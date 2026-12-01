@@ -872,7 +872,7 @@ export function FinancesManager({
           </p>
         )}
 
-        <AdminDataTable isEmpty={expenses.length === 0} emptyMessage="No expenses recorded yet.">
+        <AdminDataTable maxRows={6} isEmpty={expenses.length === 0} emptyMessage="No expenses recorded yet.">
           <AdminTableHead>
             <AdminTableHeaderCell className="w-14">
               <span className="sr-only">Invoice preview</span>
@@ -1114,7 +1114,7 @@ export function FinancesManager({
           </Dialog>
         </div>
 
-        <AdminDataTable isEmpty={payouts.length === 0} emptyMessage="No payments recorded yet.">
+        <AdminDataTable maxRows={6} isEmpty={payouts.length === 0} emptyMessage="No payments recorded yet.">
           <AdminTableHead>
             <AdminTableHeaderCell>Date</AdminTableHeaderCell>
             <AdminTableHeaderCell>Amount</AdminTableHeaderCell>

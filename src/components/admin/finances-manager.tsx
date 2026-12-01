@@ -4,6 +4,7 @@ import { useRef, useState, useTransition } from "react";
 import { format, parseISO } from "date-fns";
 import {
   Check,
+  CheckCheck,
   ExternalLink,
   Eye,
   FileText,
@@ -25,8 +26,8 @@ import {
   deletePayout,
   dismissInboxInvoice,
   readInvoiceLines,
-  recordExpenseSettlement,
   setExpensePaid,
+  setExpenseSettled,
   updateExpense,
 } from "@/app/actions/admin/finances";
 import {
@@ -97,6 +98,7 @@ function inboxDraft(item: InboxItem): Expense {
     paid_on: item.invoice_date ?? item.received_at.slice(0, 10),
     shared: item.suggested_shared,
     items: item.items,
+    settled_on: null,
   };
 }
 
@@ -524,6 +526,54 @@ function ExpenseFields({
   );
 }
 
+/** Mike's share of an invoice Max paid, or Max's half of a bill Mike paid. */
+function shareOf(e: Expense) {
+  return settlementAmount(e.category, e.expense_date, splitAmount(e));
+}
+
+/** Open/settled label. Changes no money: the balance already counts every paid expense. */
+function SettleToggle({
+  expense,
+  disabled,
+  onToggle,
+}: {
+  expense: Expense;
+  disabled: boolean;
+  onToggle: (settled: boolean) => void;
+}) {
+  const who = isPaidByOwner(expense.category)
+    ? `${PARTNER_NAMES.incubator}'s share`
+    : `${PARTNER_NAMES.owner}'s half`;
+  const amount = euro.format(shareOf(expense));
+
+  if (expense.settled_on) {
+    return (
+      <button
+        type="button"
+        onClick={() => onToggle(false)}
+        disabled={disabled}
+        title={`${who} ${amount}. Click to mark as open again`}
+        className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 transition hover:border-emerald-400/60 disabled:opacity-60"
+      >
+        <CheckCheck className="h-3.5 w-3.5" />
+        Settled {formatDate(expense.settled_on)}
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => onToggle(true)}
+      disabled={disabled}
+      title="Click once you've settled up for this one"
+      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-200 transition hover:border-amber-400/60 disabled:opacity-60"
+    >
+      <HandCoins className="h-3.5 w-3.5" />
+      {who} {amount} · open
+    </button>
+  );
+}
+
 function readExpenseForm(formData: FormData) {
   const items = parseExpenseItems(JSON.parse(String(formData.get("items") ?? "[]")));
   return {
@@ -640,14 +690,10 @@ export function FinancesManager({
     });
   }
 
-  function handleSettle(expense: Expense) {
-    const amount = settlementAmount(expense.category, expense.expense_date, splitAmount(expense));
-    const message = isPaidByOwner(expense.category)
-      ? `Record that ${PARTNER_NAMES.incubator} paid ${PARTNER_NAMES.owner} ${euro.format(amount)} for this expense? Only do this if cash changed hands: it adds ${euro.format(amount)} back to what ${PARTNER_NAMES.owner} owes ${PARTNER_NAMES.incubator}.`
-      : `Record that ${PARTNER_NAMES.owner} paid ${PARTNER_NAMES.incubator} ${euro.format(amount)} for this bill?`;
-    if (!confirm(message)) return;
+  function handleSetSettled(id: string, settled: boolean) {
+    if (!settled && !confirm("Mark this expense as open again?")) return;
     startTransition(async () => {
-      const result = await recordExpenseSettlement(expense.id, today);
+      const result = await setExpenseSettled(id, settled, today);
       if (result.success) toast.success(result.message);
       else toast.error(result.message);
     });
@@ -669,6 +715,8 @@ export function FinancesManager({
         amount: Number(formData.get("amount")),
         method: (formData.get("method") as string) || null,
         notes: (formData.get("notes") as string) || null,
+        settle_through:
+          formData.get("settle") === "on" ? String(formData.get("settle_through") ?? "") : null,
       });
       if (result.success) {
         toast.success(result.message);
@@ -686,18 +734,13 @@ export function FinancesManager({
     });
   }
 
-  const settlementByExpense = new Map(
-    payouts.filter((p) => p.expense_id).map((p) => [p.expense_id as string, p]),
-  );
-
-  function handleUndoSettlement(payoutId: string) {
-    if (!confirm("Undo this payment record?")) return;
-    startTransition(async () => {
-      const result = await deletePayout(payoutId);
-      if (result.success) toast.success("Payment undone.");
-      else toast.error(result.message);
-    });
-  }
+  const openExpenses = expenses.filter((e) => e.paid_on && !e.settled_on && isSplitExpense(e));
+  const openShare = (byOwner: boolean) =>
+    openExpenses
+      .filter((e) => isPaidByOwner(e.category) === byOwner)
+      .reduce((sum, e) => sum + shareOf(e), 0);
+  const openOwnerOwes = openShare(false);
+  const openIncubatorShare = openShare(true);
 
   return (
     <div className="space-y-10">
@@ -812,6 +855,23 @@ export function FinancesManager({
           </DialogContent>
         </Dialog>
 
+        {openExpenses.length > 0 && (
+          <p className="text-sm text-white/70">
+            Not settled yet:{" "}
+            <span className="text-amber-200">
+              {PARTNER_NAMES.owner}&apos;s half of bills {euro.format(openOwnerOwes)}
+            </span>
+            {" · "}
+            <span className="text-amber-200">
+              {PARTNER_NAMES.incubator}&apos;s share of invoices {euro.format(openIncubatorShare)}
+            </span>
+            <span className="block text-xs text-white/40">
+              Labels only. The balance above already counts every paid expense; settle up with
+              Record payment.
+            </span>
+          </p>
+        )}
+
         <AdminDataTable isEmpty={expenses.length === 0} emptyMessage="No expenses recorded yet.">
           <AdminTableHead>
             <AdminTableHeaderCell className="w-14">
@@ -880,41 +940,13 @@ export function FinancesManager({
                           <Undo2 className="h-4 w-4 text-white/50" />
                         </Button>
                       </div>
-                      {settlementByExpense.has(e.id) ? (
-                        <div className="flex items-center gap-1">
-                          <Badge variant="success">
-                            {isPaidByOwner(e.category)
-                              ? PARTNER_NAMES.incubator
-                              : PARTNER_NAMES.owner}
-                            &apos;s share paid
-                          </Badge>
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            onClick={() => handleUndoSettlement(settlementByExpense.get(e.id)!.id)}
-                            disabled={isPending}
-                            title="Undo this payment"
-                          >
-                            <Undo2 className="h-4 w-4 text-white/50" />
-                          </Button>
-                        </div>
-                      ) : isSplitExpense(e) ? (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => handleSettle(e)}
+                      {isSplitExpense(e) && (
+                        <SettleToggle
+                          expense={e}
                           disabled={isPending}
-                        >
-                          <HandCoins className="h-4 w-4" />
-                          {isPaidByOwner(e.category)
-                            ? PARTNER_NAMES.incubator
-                            : PARTNER_NAMES.owner}{" "}
-                          needs to pay{" "}
-                          {euro.format(
-                            settlementAmount(e.category, e.expense_date, splitAmount(e)),
-                          )}
-                        </Button>
-                      ) : null}
+                          onToggle={(settled) => handleSetSettled(e.id, settled)}
+                        />
+                      )}
                     </div>
                   ) : (
                     <Button
@@ -1058,6 +1090,23 @@ export function FinancesManager({
                 <div className="space-y-2">
                   <Label htmlFor="payout_notes">Notes</Label>
                   <Textarea id="payout_notes" name="notes" />
+                </div>
+                <div className="space-y-2 rounded-xl border border-white/10 p-3">
+                  <label className="flex items-start gap-2 text-sm text-white/80">
+                    <input type="checkbox" name="settle" defaultChecked className="mt-0.5" />
+                    <span>
+                      Mark expenses as settled up to
+                      <span className="block text-xs text-white/50">
+                        Every paid expense on or before this date gets a green Settled label.
+                      </span>
+                    </span>
+                  </label>
+                  <Input
+                    aria-label="Settle expenses up to"
+                    name="settle_through"
+                    type="date"
+                    defaultValue={today}
+                  />
                 </div>
                 <SubmitButton isPending={isPending} label="Record payment" pendingLabel="Saving..." />
               </form>

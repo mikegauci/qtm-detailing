@@ -273,6 +273,7 @@ export type Database = {
           items: Json
           notes: string | null
           paid_on: string | null
+          settled_on: string | null
           shared: boolean
         }
         Insert: {
@@ -287,6 +288,7 @@ export type Database = {
           items?: Json
           notes?: string | null
           paid_on?: string | null
+          settled_on?: string | null
           shared?: boolean
         }
         Update: {
@@ -301,6 +303,7 @@ export type Database = {
           items?: Json
           notes?: string | null
           paid_on?: string | null
+          settled_on?: string | null
           shared?: boolean
         }
         Relationships: []

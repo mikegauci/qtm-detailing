@@ -6,11 +6,6 @@ import { requireAdmin } from "@/lib/supabase/admin";
 import { readLinesFromStoredInvoices } from "@/lib/finance/invoice-inbox";
 import {
   EXPENSE_CATEGORIES,
-  PARTNER_NAMES,
-  isPaidByOwner,
-  isSplitExpense,
-  settlementAmount,
-  splitAmount,
   type ExpenseItem,
   type ExpenseCategory,
 } from "@/lib/admin/partner-split";
@@ -316,9 +311,14 @@ export async function createPayout(data: {
   amount: number;
   method?: string | null;
   notes?: string | null;
+  /** Marks every paid, still-open expense dated on or before this day as settled. */
+  settle_through?: string | null;
 }): Promise<ActionResult> {
   const { supabase } = await requireAdmin();
   if (!DATE_RE.test(data.paid_on)) return { success: false, message: "Invalid date." };
+  if (data.settle_through && !DATE_RE.test(data.settle_through)) {
+    return { success: false, message: "Invalid settle-up date." };
+  }
   if (!Number.isFinite(data.amount) || data.amount <= 0) {
     return { success: false, message: "Amount must be more than zero." };
   }
@@ -331,49 +331,54 @@ export async function createPayout(data: {
   });
 
   if (error) return { success: false, message: error.message };
+
+  let settledCount = 0;
+  if (data.settle_through) {
+    const { data: settled, error: settleError } = await supabase
+      .from("finance_expenses")
+      .update({ settled_on: data.paid_on })
+      .lte("expense_date", data.settle_through)
+      .not("paid_on", "is", null)
+      .is("settled_on", null)
+      .select("id");
+    revalidateFinances();
+    if (settleError) {
+      return {
+        success: false,
+        message: `Payment recorded, but marking expenses settled failed: ${settleError.message}`,
+      };
+    }
+    settledCount = settled?.length ?? 0;
+  }
+
   revalidateFinances();
-  return { success: true, message: "Payment recorded." };
+  return {
+    success: true,
+    message: settledCount
+      ? `Payment recorded. ${settledCount} expense${settledCount === 1 ? "" : "s"} marked settled.`
+      : "Payment recorded.",
+  };
 }
 
-export async function recordExpenseSettlement(
-  expenseId: string,
-  paidOn: string,
+/** Marks an expense settled (or open again). A label only: the balance never reads it. */
+export async function setExpenseSettled(
+  id: string,
+  settled: boolean,
+  settledOn?: string,
 ): Promise<ActionResult> {
   const { supabase } = await requireAdmin();
-  if (!DATE_RE.test(paidOn)) return { success: false, message: "Invalid date." };
+  if (settled && settledOn && !DATE_RE.test(settledOn)) {
+    return { success: false, message: "Invalid date." };
+  }
 
-  const { data: expense } = await supabase
+  const { error } = await supabase
     .from("finance_expenses")
-    .select("category, description, amount, expense_date, shared, items")
-    .eq("id", expenseId)
-    .single();
+    .update({ settled_on: settled ? (settledOn ?? new Date().toISOString().slice(0, 10)) : null })
+    .eq("id", id);
 
-  if (!expense) return { success: false, message: "Expense not found." };
-
-  if (!isSplitExpense(expense)) {
-    return { success: false, message: "This expense is not split, so there is nothing to settle." };
-  }
-  const byOwner = isPaidByOwner(expense.category);
-  const amount = settlementAmount(expense.category, expense.expense_date, splitAmount(expense));
-  if (amount <= 0) return { success: false, message: "Nothing to settle on this expense." };
-
-  const payer = byOwner ? PARTNER_NAMES.incubator : PARTNER_NAMES.owner;
-  const { error } = await supabase.from("partner_payouts").insert({
-    paid_on: paidOn,
-    amount,
-    expense_id: expenseId,
-    direction: byOwner ? "to_owner" : "to_incubator",
-    notes: `${payer}'s share of ${expense.description}`,
-  });
-
-  if (error) {
-    return {
-      success: false,
-      message: error.code === "23505" ? "Already recorded for this expense." : error.message,
-    };
-  }
+  if (error) return { success: false, message: error.message };
   revalidateFinances();
-  return { success: true, message: `Recorded ${payer}'s share.` };
+  return { success: true, message: settled ? "Marked as settled." : "Marked as open." };
 }
 
 export async function deletePayout(id: string): Promise<ActionResult> {

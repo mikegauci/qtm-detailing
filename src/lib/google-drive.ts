@@ -1,8 +1,12 @@
+import { Readable } from "node:stream";
 import { google } from "googleapis";
 import { createClient } from "@/lib/supabase/server";
 
 const PROVIDER = "google_drive";
-const SCOPES = ["https://www.googleapis.com/auth/drive.readonly"];
+const SCOPES = [
+  "https://www.googleapis.com/auth/drive.readonly",
+  "https://www.googleapis.com/auth/drive.file",
+];
 
 export const DRIVE_CONNECTION_EXPIRED_MESSAGE =
   "Google Drive connection expired. Reconnect in Settings to continue.";
@@ -265,12 +269,11 @@ export async function getFileThumbnail(
   return withDriveErrorHandling(async () => {
     const auth = await getAuthenticatedOAuthClient();
     const drive = google.drive({ version: "v3", auth });
-    const accessToken = auth.credentials.access_token;
-
     const { data: file } = await drive.files.get({
       fileId,
-      fields: "thumbnailLink,mimeType",
+      fields: "thumbnailLink,mimeType,size",
     });
+    const accessToken = auth.credentials.access_token;
 
     if (file.thumbnailLink && accessToken) {
       const response = await fetch(file.thumbnailLink, {
@@ -286,6 +289,19 @@ export async function getFileThumbnail(
       }
     }
 
+    if (file.mimeType?.startsWith("video/")) {
+      const size = Number(file.size);
+      if (!Number.isSafeInteger(size) || size <= 0 || size > 50_000_000) return null;
+      try {
+        const { makeVideoThumbnail } = await import("@/lib/video/ffmpeg");
+        const data = await makeVideoThumbnail(await downloadFile(fileId));
+        return data.length ? { data, contentType: "image/jpeg" } : null;
+      } catch {
+        return null;
+      }
+    }
+
+    if (!file.mimeType?.startsWith("image/")) return null;
     try {
       const sharp = (await import("sharp")).default;
       const original = await downloadFile(fileId);
@@ -316,5 +332,53 @@ export async function saveDriveTokens(tokens: {
       ? new Date(tokens.expiry_date).toISOString()
       : null,
     updated_at: new Date().toISOString(),
+  });
+}
+
+export async function listReelDriveFiles(folderId: string, pageToken?: string) {
+  return withDriveErrorHandling(async () => {
+    const drive = await getDriveClient();
+    const response = await drive.files.list({
+      q: `'${folderId}' in parents and trashed = false and (mimeType contains 'image/' or mimeType contains 'video/' or mimeType = 'application/vnd.google-apps.folder')`,
+      fields: "nextPageToken,files(id,name,mimeType,size)",
+      orderBy: "folder,name",
+      pageToken,
+      pageSize: 60,
+    });
+    return { files: response.data.files ?? [], nextPageToken: response.data.nextPageToken };
+  });
+}
+
+export async function downloadReelDriveFile(fileId: string, maxBytes: number) {
+  return withDriveErrorHandling(async () => {
+    const drive = await getDriveClient();
+    const { data: file } = await drive.files.get({ fileId, fields: "name,mimeType,size,trashed" });
+    if (file.trashed || !file.mimeType || !/^(image|video)\//.test(file.mimeType)) {
+      throw new Error("Choose a photo or video from Google Drive.");
+    }
+    const size = Number(file.size);
+    if (!Number.isSafeInteger(size) || size <= 0 || size > maxBytes) {
+      throw new Error("Choose a Drive file under 50 MB.");
+    }
+    return { data: await downloadFile(fileId), name: file.name ?? "Drive media", mimeType: file.mimeType };
+  });
+}
+
+export async function saveReelToDrive(video: Buffer, name: string) {
+  return withDriveErrorHandling(async () => {
+    const drive = await getDriveClient();
+    try {
+      const result = await drive.files.create({
+        requestBody: { name, mimeType: "video/mp4" },
+        media: { mimeType: "video/mp4", body: Readable.from([video]) },
+        fields: "id,webViewLink",
+      });
+      return result.data;
+    } catch (error) {
+      if ((error as { response?: { status?: number } }).response?.status === 403) {
+        throw new Error("Reconnect Google Drive in Settings to grant permission to save videos.");
+      }
+      throw error;
+    }
   });
 }

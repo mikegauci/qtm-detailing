@@ -1,6 +1,6 @@
 "use client";
 
-import { ImageIcon } from "lucide-react";
+import { Clapperboard, ImageIcon } from "lucide-react";
 import { useImageLoadError } from "@/hooks/use-image-load-error";
 import { cn } from "@/lib/utils";
 
@@ -8,14 +8,19 @@ type DriveThumbnailProps = {
   fileId: string;
   name: string;
   size?: "sm" | "lg";
+  kind?: "image" | "video";
+  decorative?: boolean;
 };
 
 export function DriveThumbnail({
   fileId,
   name,
   size = "lg",
+  kind = "image",
+  decorative = false,
 }: DriveThumbnailProps) {
   const { hasError, onError } = useImageLoadError();
+  const PlaceholderIcon = kind === "video" ? Clapperboard : ImageIcon;
 
   if (hasError) {
     return (
@@ -25,7 +30,7 @@ export function DriveThumbnail({
           size === "lg" ? "aspect-square" : "h-12 w-12",
         )}
       >
-        <ImageIcon
+        <PlaceholderIcon
           className={cn(
             "text-white/40",
             size === "lg" ? "h-8 w-8" : "h-5 w-5",
@@ -37,8 +42,8 @@ export function DriveThumbnail({
 
   return (
     <img
-      src={`/api/google-drive/thumbnail/${fileId}`}
-      alt={name}
+      src={`/api/google-drive/thumbnail/${encodeURIComponent(fileId)}`}
+      alt={decorative ? "" : name}
       loading="lazy"
       className={cn(
         "rounded-lg object-cover bg-white/10",

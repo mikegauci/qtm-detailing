@@ -880,6 +880,33 @@ export type Database = {
         }
         Relationships: []
       }
+      video_ai_costs: {
+        Row: {
+          amount_usd: number
+          created_at: string
+          id: string
+          operation: string
+          reel_id: string
+          user_id: string
+        }
+        Insert: {
+          amount_usd: number
+          created_at?: string
+          id?: string
+          operation: string
+          reel_id: string
+          user_id?: string
+        }
+        Update: {
+          amount_usd?: number
+          created_at?: string
+          id?: string
+          operation?: string
+          reel_id?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       vehicles: {
         Row: {
           created_at: string

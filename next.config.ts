@@ -23,6 +23,11 @@ const supabaseHost = getSupabaseHostname();
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  serverExternalPackages: ["@ffmpeg-installer/ffmpeg"],
+  outputFileTracingIncludes: {
+    "/api/google-drive/thumbnail/*": ["./node_modules/@ffmpeg-installer/linux-x64/**/*"],
+    "/api/admin/video/*": ["./node_modules/@ffmpeg-installer/linux-x64/**/*", "./public/qtm-logo.png"],
+  },
   experimental: {
     optimizePackageImports: ["lucide-react", "motion"],
   },

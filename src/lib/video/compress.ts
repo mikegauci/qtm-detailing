@@ -24,7 +24,7 @@ export async function prepareVideo(file: File, onProgress: (fraction: number) =>
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   try {
     const track = await input.getPrimaryVideoTrack();
-    if (!track) throw new Error("This file has no video.");
+    if (!track) throw new Error("the file has no video track. Fix: check it plays on your phone, then add it again.");
     const width = track.displayWidth;
     const height = track.displayHeight;
     const longSide = Math.max(width, height);
@@ -33,10 +33,10 @@ export async function prepareVideo(file: File, onProgress: (fraction: number) =>
     if (!needsWork) return { file, compressed: false };
 
     const duration = await input.computeDuration();
-    if (!duration || !Number.isFinite(duration)) throw new Error("This video's length couldn't be read.");
+    if (!duration || !Number.isFinite(duration)) throw new Error("its length couldn't be read, so the file may be damaged. Fix: re-export it from your phone.");
     const bitrate = Math.min(MAX_BITRATE, Math.floor(TARGET_BYTES * 8 / duration));
     if (bitrate < MIN_BITRATE) {
-      throw new Error(`This video is ${Math.round(duration / 60)} minutes long. Trim it to under 5 minutes on your phone first.`);
+      throw new Error(`it's ${Math.round(duration / 60)} minutes long, too long to fit 50 MB. Fix: trim it to under 5 minutes on your phone first.`);
     }
     // A second, smaller pass in case the encoder overshoots (very detailed or noisy footage).
     const attempts = [{ long: MAX_LONG_SIDE, bitrate }, { long: 1280, bitrate: Math.max(MIN_BITRATE, bitrate / 2) }];
@@ -45,7 +45,7 @@ export async function prepareVideo(file: File, onProgress: (fraction: number) =>
       const size = { width: even(width * scale), height: even(height * scale) };
       const quality = new Quality({ bitrate: attempt.bitrate, bitrateMode: "constant" });
       if (!(await canEncodeVideo("avc", { ...size, quality }))) {
-        throw new Error("This browser can't compress video. Try Safari or Chrome, or export a smaller video from your phone.");
+        throw new Error("this browser can't compress video (needs iOS 17+ or a recent Chrome). Fix: update the browser, or export the video at 1080p from your phone.");
       }
       const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
       const conversion = await Conversion.init({
@@ -55,17 +55,17 @@ export async function prepareVideo(file: File, onProgress: (fraction: number) =>
         audio: { discard: true },
         showWarnings: false,
       });
-      if (!conversion.isValid) throw new Error("This video format can't be converted in this browser.");
+      if (!conversion.isValid) throw new Error("this browser can't decode the video's format. Fix: re-export it as MP4 from your phone.");
       conversion.onProgress = (progress) => onProgress((index + progress) / (index + 1));
       await conversion.execute();
       const buffer = output.target.buffer;
-      if (!buffer?.byteLength) throw new Error("Compressing the video produced an empty file.");
+      if (!buffer?.byteLength) throw new Error("compressing it produced an empty file. Fix: try again, or export it at 1080p from your phone.");
       if (buffer.byteLength <= MAX_FILE_BYTES) {
         const name = file.name.replace(/\.[^.]+$/, "") + ".mp4";
         return { file: new File([buffer], name, { type: "video/mp4" }), compressed: true };
       }
     }
-    throw new Error("This video is still over 50 MB after compressing. Trim it on your phone first.");
+    throw new Error("it's still over 50 MB after compressing. Fix: trim it on your phone first.");
   } finally {
     input.dispose();
   }

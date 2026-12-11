@@ -5,8 +5,8 @@ import Link from "next/link";
 import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, arrayMove, horizontalListSortingStrategy, sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import {
-  ArrowLeft, ArrowRight, CircleCheck, Clapperboard, Download, FolderOpen, GripVertical, ImagePlus,
-  LoaderCircle, Music2, Share2, Sparkles, Trash2, Undo2, Upload, X,
+  ArrowLeft, ArrowRight, CircleCheck, Clapperboard, Download, FolderOpen, GripHorizontal, ImageIcon, ImagePlus,
+  LoaderCircle, Music2, Share2, Sparkles, Trash2, Undo2, Upload, Video, X,
 } from "lucide-react";
 import {
   ANIMATION_COST_USD, EFFECTS, EFFECT_LABELS, ENHANCING_EFFECTS, MAX_BLUR_BOXES, MAX_CLIPS, MAX_FILE_BYTES, MIN_CLIP_SECONDS,
@@ -16,6 +16,7 @@ import {
 } from "@/lib/video/project";
 import { DriveThumbnail } from "@/components/admin/drive-thumbnail";
 import { useSortableRow } from "@/components/admin/sortable-row";
+import { EffectCard, EffectStyles } from "@/components/admin/effect-preview";
 import { PlateReview, groupPlates, type PlateDecision, type PlateReviewItem } from "@/components/admin/plate-review";
 
 const button = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-white/15 bg-white/5 px-3 text-sm font-medium text-white transition hover:bg-white/10 active:scale-[.98] disabled:pointer-events-none disabled:opacity-40";
@@ -45,31 +46,55 @@ const ROLE_STYLES: Record<Role, string> = {
 const MAX_FRAMES = 48;
 const HISTORY_LIMIT = 40;
 
+const OFFLINE = "Couldn't reach the server. Fix: check your phone has signal or Wi-Fi, then try again.";
+
 async function api<T>(operation: string, data: object): Promise<T> {
-  const response = await fetch(`/api/admin/video/${operation}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`/api/admin/video/${operation}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+  } catch {
+    throw new Error(OFFLINE);
+  }
   const result = await response.json().catch(() => null);
-  if (!response.ok || !result) throw new Error(result?.error ?? "The editor could not reach the server. Try again.");
-  return result as T;
+  if (response.ok && result) return result as T;
+  if (result?.error) throw new Error(result.error);
+  throw new Error(httpProblem(response.status));
+}
+
+/** Errors from the hosting platform itself, before the app could answer. */
+function httpProblem(status: number) {
+  if (status === 401 || status === 403) return "Your admin session expired. Fix: reload the page and sign in again.";
+  if (status === 413) return "Too much data was sent at once. Fix: remove a few clips, or split the reel into two.";
+  if (status === 504 || status === 408) return "The server ran out of time (5-minute limit). Fix: use fewer or shorter clips, then try again.";
+  if (status === 429) return "Too many requests in a row. Fix: wait a minute and try again.";
+  if (status >= 500) return `The server crashed (HTTP ${status}). Fix: try again; if it repeats, send this message to the developer.`;
+  return `The server answered with HTTP ${status}. Fix: reload the page and try again.`;
 }
 
 function readDuration(url: string) {
   return new Promise<number>((resolve, reject) => {
     const video = document.createElement("video");
     video.preload = "metadata";
-    const timeout = window.setTimeout(() => finish(), 12_000);
-    function finish(seconds?: number) {
+    const timeout = window.setTimeout(() => finish(undefined, "timeout"), 12_000);
+    function finish(seconds?: number, problem?: "timeout" | "format" | "network") {
       window.clearTimeout(timeout);
       video.removeAttribute("src");
       video.load();
-      if (seconds && Number.isFinite(seconds) && seconds >= MIN_CLIP_SECONDS && seconds <= 3600) resolve(seconds);
-      else reject(new Error("This video couldn't be read on this device. Try an H.264 MP4."));
+      if (seconds && Number.isFinite(seconds) && seconds >= MIN_CLIP_SECONDS && seconds <= 3600) return resolve(seconds);
+      if (seconds && seconds < MIN_CLIP_SECONDS) return reject(new Error(`The video is only ${seconds.toFixed(2)}s long; clips must be at least ${MIN_CLIP_SECONDS}s. Fix: use a longer clip.`));
+      if (seconds && seconds > 3600) return reject(new Error("The video is over an hour long. Fix: trim it on your phone first."));
+      reject(new Error(problem === "format"
+        ? "This browser can't play the video's format (often iPhone HEVC or a screen recording). Fix: on iPhone set Settings → Camera → Formats → Most Compatible, or re-export the clip as MP4."
+        : problem === "network"
+          ? "The video stopped downloading. Fix: check your connection, then remove the clip and add it again."
+          : "The video took over 12 seconds to open. Fix: check your connection and try again, or use a shorter clip."));
     }
     video.onloadedmetadata = () => finish(video.duration);
-    video.onerror = () => finish();
+    video.onerror = () => finish(undefined, video.error?.code === MediaError.MEDIA_ERR_NETWORK ? "network" : "format");
     video.src = url;
   });
 }
@@ -201,7 +226,11 @@ async function waitForAnimation(ticket: { id: string; signature: string }) {
     const result = await api<Asset | { pending: true }>("animation-status", ticket);
     if (!("pending" in result)) return result;
   }
-  throw new Error("The photo animation took too long.");
+  throw new Error("fal.ai hadn't finished the photo animation after 6 minutes. Fix: try again later, or use Gentle photo zoom.");
+}
+
+function megabytes(bytes: number) {
+  return `${Math.round(bytes / 1e6)} MB`;
 }
 
 function playbackRate(clip: Clip) {
@@ -254,23 +283,37 @@ function TimelineClip({ clip, index, url, selected, disabled, onSelect }: {
   const { setNodeRef, style, isDragging, dragHandleProps } = useSortableRow(clip.id, disabled);
   const surface = selected ? "border-violet-400 bg-violet-500/20" : "border-white/10 bg-white/5";
 
-  return <div ref={setNodeRef} style={style} className={`relative flex min-h-16 w-40 shrink-0 snap-start items-stretch overflow-hidden rounded-lg border ${surface} ${isDragging ? "z-10 opacity-80" : ""}`}>
-    {clip.kind === "image" && url &&
-      // eslint-disable-next-line @next/next/no-img-element
-      <img alt="" src={url} className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25" />}
-    <button type="button" disabled={disabled} aria-pressed={selected} onClick={onSelect}
-      className="relative min-w-0 flex-1 px-2 py-2 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-300">
-      <span className="block truncate text-xs text-white">{index + 1}. {clip.name}</span>
-      <span className="flex items-center gap-1.5 text-[11px] tabular-nums text-zinc-300">
-        {clip.role && <span className={`rounded px-1 font-medium ${ROLE_STYLES[clip.role]}`}>{ROLE_LABELS[clip.role]}</span>}
-        {formatTime(clip.length)}{clip.generated ? " · AI" : ""}
+  const KindIcon = clip.kind === "image" ? ImageIcon : Video;
+  const kindLabel = clip.generated ? "AI motion clip" : clip.kind === "image" ? "Photo" : "Video clip";
+
+  return <div ref={setNodeRef} style={style} className={`relative flex h-48 w-28 shrink-0 snap-start flex-col overflow-hidden rounded-xl border-2 sm:h-52 sm:w-32 ${surface} ${isDragging ? "z-10 opacity-80" : ""}`}>
+    <button type="button" disabled={disabled} aria-pressed={selected} onClick={onSelect} aria-label={`${kindLabel} ${index + 1}: ${clip.name}, ${formatTime(clip.length)}`}
+      className="relative min-h-0 flex-1 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-300">
+      {url && (clip.kind === "image"
+        // eslint-disable-next-line @next/next/no-img-element
+        ? <img alt="" src={url} className="pointer-events-none absolute inset-0 h-full w-full object-cover" />
+        : <video src={`${url}#t=${(clip.start + 0.1).toFixed(2)}`} muted playsInline preload="metadata" aria-hidden="true"
+          className="pointer-events-none absolute inset-0 h-full w-full object-cover" />)}
+      <span className="absolute inset-0 bg-gradient-to-b from-black/50 via-transparent to-black/85" aria-hidden="true" />
+      <span className="absolute top-1.5 left-1.5 grid size-6 place-items-center rounded-full bg-black/70 text-[11px] font-semibold tabular-nums text-white" aria-hidden="true">{index + 1}</span>
+      <span className={`absolute top-1.5 right-1.5 flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${clip.generated ? "bg-violet-600 text-white" : clip.kind === "image" ? "bg-sky-500/90 text-black" : "bg-amber-400/90 text-black"}`}
+        aria-hidden="true" title={kindLabel}>
+        {clip.generated ? <Sparkles className="size-3" /> : <KindIcon className="size-3" />}
+        {clip.generated ? "AI" : clip.kind === "image" ? "Photo" : "Video"}
+      </span>
+      <span className="absolute inset-x-0 bottom-0 space-y-1 p-2" aria-hidden="true">
+        <span className="block truncate text-xs font-medium text-white">{clip.name}</span>
+        <span className="flex items-center gap-1.5 text-[11px] tabular-nums text-zinc-200">
+          {clip.role && <span className={`rounded px-1 font-medium ${ROLE_STYLES[clip.role]}`}>{ROLE_LABELS[clip.role]}</span>}
+          {formatTime(clip.length)}
+        </span>
       </span>
     </button>
     <button type="button" disabled={disabled}
       {...dragHandleProps?.attributes} {...dragHandleProps?.listeners}
       aria-label={`Reorder clip ${index + 1}: ${clip.name}`}
-      className="relative grid w-11 shrink-0 touch-none cursor-grab place-items-center border-l border-white/10 text-zinc-300 hover:bg-white/10 active:cursor-grabbing focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-300 disabled:cursor-default disabled:opacity-40">
-      <GripVertical className="size-4" aria-hidden="true" />
+      className="relative flex h-9 shrink-0 touch-none cursor-grab items-center justify-center gap-1 border-t border-white/10 bg-black/40 text-[11px] text-zinc-300 hover:bg-white/10 active:cursor-grabbing focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-300 disabled:cursor-default disabled:opacity-40">
+      <GripHorizontal className="size-4" aria-hidden="true" /> Drag
     </button>
   </div>;
 }
@@ -366,10 +409,14 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         }));
         if (active) {
           setUrls(Object.fromEntries(fetched.flatMap((result) => result.status === "fulfilled" ? [result.value] : [])));
-          if (fetched.some((result) => result.status === "rejected")) setError("Some draft media could not be reopened.");
+          const missing = fetched.flatMap((result, index) => result.status === "rejected" ? [assets[index]] : []);
+          if (missing.length) {
+            const names = parsed.data.clips.filter((clip) => missing.includes(clip.asset)).map((clip) => `“${clip.name}”`);
+            setError(`${names.join(", ")} couldn't be reopened from storage (the files may have been deleted). Fix: remove ${names.length > 1 ? "those clips" : "that clip"} and add ${names.length > 1 ? "them" : "it"} again.`);
+          }
         }
       } catch {
-        if (active) setError("Couldn't reopen the draft on this device.");
+        if (active) setError("The saved draft on this device is damaged or from an older version. Fix: tap New reel and add your media again.");
       } finally {
         if (active) setLoaded(true);
       }
@@ -467,7 +514,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         setAnimation(null);
       } catch (reason) {
         if (active) {
-          setError(reason instanceof Error ? reason.message : "The animation failed.");
+          setError(reason instanceof Error ? reason.message : "The photo animation failed for an unknown reason. Fix: try again, or use Gentle photo zoom.");
           setAnimation(null);
         }
       }
@@ -481,7 +528,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setError("");
     setNote("");
     try { await work(); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "Try again."); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : `${label.replace(/…$/, "")} failed for an unknown reason. Fix: try again; if it repeats, reload the page.`); }
     finally { setBusy(""); }
   }
 
@@ -556,37 +603,55 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     const available = MAX_CLIPS - project.clips.length;
     const list = files.slice(0, available);
     const problems: string[] = [];
+    const compressed: string[] = [];
     for (const [index, original] of list.entries()) {
       const step = `${index + 1} of ${list.length}`;
       setBusy(`Uploading ${step}`);
       try {
         const kind = original.type.startsWith("image/") ? "image" : original.type.startsWith("video/") ? "video" : null;
-        if (!kind || original.size === 0) throw new Error("Choose a photo or video.");
+        if (!kind) throw new Error(`it's a ${original.type || "unknown"} file, not a photo or video. Fix: pick a JPG/PNG/HEIC photo or an MP4/MOV video.`);
+        if (original.size === 0) throw new Error("the file is empty (0 bytes), often an iCloud file that hasn't downloaded. Fix: open it in Photos first so it downloads, then add it again.");
         let file = original;
+        if (kind === "image") {
+          const bitmap = await createImageBitmap(original).catch(() => null);
+          if (!bitmap) throw new Error("the photo couldn't be opened: it's damaged, or a HEIC photo the server can't read. Fix: on iPhone set Settings → Camera → Formats → Most Compatible, or share the photo as JPEG, then add it again.");
+          bitmap.close();
+        }
         if (kind === "video") {
           setBusy(`Preparing video ${step}…`);
           try {
             const { prepareVideo } = await import("@/lib/video/compress");
             const result = await prepareVideo(original, (fraction) => setBusy(`Compressing video ${step}… ${Math.round(fraction * 100)}%`));
             file = result.file;
-            if (result.compressed) setBusy(`Uploading ${step}`);
+            if (result.compressed) {
+              setBusy(`Uploading ${step}`);
+              if (original.size > MAX_FILE_BYTES) compressed.push(`“${original.name}” was ${megabytes(original.size)}, over the 50 MB limit, so it was compressed to ${megabytes(file.size)}.`);
+            }
           } catch (reason) {
             // A file the browser can't convert may still be usable as it is.
             if (original.size > MAX_FILE_BYTES) throw reason;
           }
         }
-        if (file.size > MAX_FILE_BYTES) throw new Error("Choose a photo or video under 50 MB.");
+        if (file.size > MAX_FILE_BYTES) {
+          throw new Error(`it's ${megabytes(file.size)}, over the 50 MB limit${kind === "image" ? "" : " and this browser couldn't compress it"}. Fix: ${kind === "image" ? "send it to yourself as a smaller photo (or screenshot it)" : "trim it on your phone, or export it at 1080p"} and add it again.`);
+        }
         const { asset, url } = await api<Asset>("upload", {});
         const uploaded = await fetch(url, { method: "PUT", headers: { "Content-Type": file.type }, body: file });
-        if (!uploaded.ok) throw new Error("Upload failed. Check your connection.");
+        if (!uploaded.ok) {
+          throw new Error(uploaded.status === 413
+            ? "storage refused the file as too large. Fix: trim it on your phone and add it again."
+            : `storage refused the upload (HTTP ${uploaded.status}). Fix: reload the page and try again.`);
+        }
         const signed = await api<{ url: string }>("sign", { asset });
         await addMedia({ asset, url: signed.url }, file.name, kind);
       } catch (reason) {
-        problems.push(`${original.name}: ${reason instanceof Error ? reason.message : "Upload failed."}`);
+        const message = reason instanceof Error ? reason.message : "the upload failed for an unknown reason. Fix: try again.";
+        problems.push(`“${original.name}” wasn't added: ${message === OFFLINE ? "the upload lost connection. Fix: check your signal or Wi-Fi, then add it again." : message.charAt(0).toLowerCase() + message.slice(1)}`);
       }
     }
-    if (files.length > available) problems.push(`A reel can contain up to ${MAX_CLIPS} clips.`);
-    if (problems.length) setError(problems.join(" "));
+    if (files.length > available) problems.push(`${files.length - available} file(s) weren't added because a reel holds up to ${MAX_CLIPS} clips. Fix: remove some clips first.`);
+    if (problems.length) setError([...problems, ...compressed].join(" "));
+    else if (compressed.length) setNote(compressed.join(" "));
   }
 
   async function browse(trail: DriveFile[], page?: string) {
@@ -625,8 +690,12 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       return [id, setClipDuration({ ...clip, transition: photo.transition, punch: photo.punch, shake: photo.shake }, photo.length)] as const;
     }));
     const replacements = new Map(results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []));
-    const failed = results.filter((result) => result.status === "rejected").length;
-    if (failed) skipped.push(`${failed} photo animation(s) failed, so the original photo was kept.`);
+    for (const [index, result] of results.entries()) {
+      if (result.status === "fulfilled") continue;
+      const name = timeline.clips.find((clip) => clip.id === chosen[index])?.name ?? "A photo";
+      const why = result.reason instanceof Error ? result.reason.message : "unknown error";
+      skipped.push(`“${name}” wasn't animated, so the still photo was kept: ${why}`);
+    }
     const animated = { ...timeline, clips: timeline.clips.map((clip) => replacements.get(clip.id) ?? clip) };
     if (replacements.size) change(() => animated);
     return { timeline: animated, skipped };
@@ -640,7 +709,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     for (const clip of timeline.clips) {
       const frames = await plateFrames(clip, urlsRef.current[clip.asset]);
       if (!frames.length) {
-        problems.add("Some shots couldn't be checked on this device.");
+        problems.add(`“${clip.name}” couldn't be read on this device to look for plates. Check it by eye and add a blur box if needed.`);
         continue;
       }
       let boxes: BlurBox[] = [];
@@ -727,7 +796,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   async function prepareShare() {
     if (!exported) return;
     const response = await fetch(exported.url);
-    if (!response.ok) throw new Error("Couldn’t open the export. Render it again.");
+    if (!response.ok) throw new Error(`The rendered MP4 couldn't be downloaded (HTTP ${response.status}; links expire after an hour). Fix: tap Render MP4 again.`);
     const file = new File([await response.blob()], "QTM-reel.mp4", { type: "video/mp4" });
     if (!navigator.canShare?.({ files: [file] })) {
       setNote("File sharing is unavailable in this browser. Download the MP4 and open it in Instagram or Edits.");
@@ -737,6 +806,9 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   }
 
   const locked = !loaded || Boolean(busy || animation);
+  const photoUrls = project.clips.filter((clip) => clip.kind === "image" && urls[clip.asset]).map((clip) => urls[clip.asset]);
+  const firstVideo = project.clips.find((clip) => clip.kind === "video" && urls[clip.asset]);
+  const previewShots = { first: photoUrls[0], second: photoUrls[1], video: firstVideo && urls[firstVideo.asset] };
   const canDock = Boolean(lastRendered && previewScrolledPast);
   const docked = canDock && !dockDismissed;
   const showingExport = Boolean(lastRendered && previewExport && !docked);
@@ -842,6 +914,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
             ? <button className={button} disabled={locked} aria-expanded={Boolean(drive)} onClick={() => drive ? setDrive(null) : void run("Opening Drive…", () => browse([]))}><FolderOpen className="size-4" /> Google Drive</button>
             : <Link className={button} href="/admin/settings/google-drive"><FolderOpen className="size-4" /> Connect Drive</Link>}
         </div>
+        <p className="mt-2 text-center text-xs text-zinc-500">Phone videos over 50 MB are compressed automatically before upload. Drive files must be under 50 MB.</p>
         {drive && <div className="mt-3 space-y-1 rounded-lg border border-white/10 p-2" aria-label="Google Drive files">
           <div className="flex items-center justify-between gap-2 px-1 text-sm">
             <span className="truncate">{folderTrail.at(-1)?.name ?? "QTM Drive media"}</span>
@@ -857,9 +930,12 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
               return <li key={file.id} className="min-w-0">
                 <button className="block h-full w-full min-w-0 overflow-hidden rounded-lg border border-white/15 bg-white/5 text-left text-white transition hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-violet-400 disabled:opacity-50"
                   aria-label={`${mediaType}: ${file.name}${tooLarge ? " · over 50 MB" : ""}`} title={file.name}
-                  disabled={locked || (!folder && (tooLarge || project.clips.length >= MAX_CLIPS))}
+                  disabled={locked || (!folder && project.clips.length >= MAX_CLIPS)}
                   onClick={() => void run("Opening Drive media…", async () => {
                     if (folder) return browse([...folderTrail, file]);
+                    if (tooLarge) {
+                      throw new Error(`“${file.name}” is ${megabytes(Number(file.size))}, over the 50 MB limit for Drive imports. Fix: download it to your phone from the Drive app, then add it with Phone files; the editor compresses it automatically.`);
+                    }
                     const imported = await api<Asset & { name: string; kind: Clip["kind"] }>("drive-import", { id: file.id });
                     await addMedia(imported, imported.name, imported.kind);
                   })}>
@@ -868,6 +944,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                       ? <span className="grid h-full place-items-center text-zinc-400"><FolderOpen className="size-7" /></span>
                       : <DriveThumbnail fileId={file.id} name={file.name} kind={kind} decorative />}
                     {kind === "video" && <span className="absolute right-1 bottom-1 grid size-6 place-items-center rounded bg-black/75"><Clapperboard className="size-3.5" /></span>}
+                    {!folder && tooLarge && <span className="absolute inset-x-1 top-1 rounded bg-amber-500/90 px-1 py-0.5 text-center text-[10px] font-semibold text-black">Over 50 MB</span>}
                   </span>
                   <span className="block truncate px-1.5 py-1.5 text-xs sm:px-2" aria-hidden="true">{file.name}</span>
                 </button>
@@ -900,7 +977,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                 </div>
               </SortableContext>
             </DndContext>
-            <button type="button" className={`${primary} w-full sm:w-auto`} disabled={locked}
+            <button type="button" disabled={locked}
+              className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-5 text-sm font-semibold text-white shadow-lg shadow-violet-900/40 transition hover:from-violet-500 hover:to-fuchsia-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-300 disabled:opacity-50 sm:w-auto"
               onClick={() => void run("Starting your reel…", async () => {
                 setCreatingReel(true);
                 try { await createAiReel(); } finally { setCreatingReel(false); }
@@ -1002,17 +1080,19 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Reel style">
           <h2 className="font-medium">Reel style</h2>
           <div>
-            <p className="mb-2 text-sm text-zinc-300">Effects the AI can use</p>
-            <div className="flex flex-wrap gap-2">
+            <p className="text-sm text-zinc-300">Effects the AI can use</p>
+            <p className="mb-2 text-xs text-zinc-500">{previewShots.first ? "Previews use your own shots." : "Previews use a sample car until you add media."} Tap to turn an effect on or off.</p>
+            <EffectStyles />
+            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
               {EFFECTS.map((effect) => {
                 const needsEnhance = ENHANCING_EFFECTS.includes(effect);
                 const unavailable = (needsEnhance && !project.enhanceAfter) || (effect === "animate" && !animationEnabled);
                 const on = project.effects[effect] && !unavailable;
-                return <button key={effect} type="button" aria-pressed={on} disabled={locked || unavailable}
-                  className={`min-h-11 rounded-full border px-3 text-sm transition disabled:opacity-40 ${on ? "border-violet-400/60 bg-violet-500/25 text-white" : "border-white/15 bg-white/5 text-zinc-400 hover:text-white"}`}
-                  onClick={() => change((current) => ({ ...current, effects: { ...current.effects, [effect]: !current.effects[effect] } }))}>
-                  {EFFECT_LABELS[effect]}
-                </button>;
+                const note = effect === "animate" && !animationEnabled ? "Needs fal.ai set up"
+                  : needsEnhance && !project.enhanceAfter ? "Turn on Enhance after shots" : undefined;
+                return <EffectCard key={effect} effect={effect} label={EFFECT_LABELS[effect]} on={on} disabled={locked || unavailable} note={note}
+                  first={previewShots.first} second={previewShots.second} video={previewShots.video}
+                  onToggle={() => change((current) => ({ ...current, effects: { ...current.effects, [effect]: !current.effects[effect] } }))} />;
               })}
             </div>
           </div>
@@ -1064,7 +1144,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
           <button className={button} disabled={locked} onClick={() => {
             if (!shareFile) return void run("Preparing file to share…", prepareShare);
             void navigator.share({ files: [shareFile] }).catch((reason) => {
-              if (reason?.name !== "AbortError") setError("Sharing failed. Download the MP4 to open it in Instagram or Edits.");
+              if (reason?.name !== "AbortError") setError(`The share menu failed (${reason?.name ?? "unknown"}). Fix: tap Download, then open the video from Photos in Instagram or Edits.`);
             });
           }}><Share2 className="size-4" /> {shareFile ? "Open share menu" : "Share to apps"}</button>
           {driveLink && <a className={button} href={driveLink} target="_blank" rel="noreferrer">Open in Drive</a>}

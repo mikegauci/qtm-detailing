@@ -18,8 +18,8 @@ export default async function GoogleDriveSettingsPage({
       <div>
         <h1 className="text-3xl font-bold">Google Drive</h1>
         <p className="mt-1 text-white/60">
-          Connect your Google account to browse Drive folders and import gallery
-          photos.
+          Connect your Google account to import photos and videos and save finished
+          reels to My Drive.
         </p>
       </div>
 
@@ -28,7 +28,8 @@ export default async function GoogleDriveSettingsPage({
           <div>
             <p className="font-medium">Connection status</p>
             <p className="text-sm text-white/60">
-              Required scopes: read-only access to Drive files.
+              QTM can read Drive media and create new reel files. Reconnect to grant
+              permission to save reels.
             </p>
           </div>
           <Badge variant={connected ? "default" : "outline"}>
@@ -47,12 +48,13 @@ export default async function GoogleDriveSettingsPage({
           </p>
         )}
 
-        <div className="mt-6 flex gap-3">
-          {!connected ? (
-            <Button asChild>
-              <a href="/api/google-drive/auth">Connect Google Drive</a>
-            </Button>
-          ) : (
+        <div className="mt-6 flex flex-wrap gap-3">
+          <Button asChild>
+            <a href="/api/google-drive/auth">
+              {connected ? "Reconnect Google Drive" : "Connect Google Drive"}
+            </a>
+          </Button>
+          {connected && (
             <Button asChild variant="outline">
               <Link href="/admin/gallery">Open Gallery Hub</Link>
             </Button>

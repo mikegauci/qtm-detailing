@@ -364,6 +364,29 @@ export async function downloadReelDriveFile(fileId: string, maxBytes: number) {
   });
 }
 
+/**
+ * Let the owner's browser stream one large Drive video so it can be compressed on the phone. Returns the current
+ * short-lived OAuth access token (about an hour) and the file details; the refresh token never leaves the server.
+ */
+export async function getDriveVideoAccess(fileId: string, maxBytes: number) {
+  return withDriveErrorHandling(async () => {
+    const client = await getAuthenticatedOAuthClient();
+    const drive = google.drive({ version: "v3", auth: client });
+    const { data: file } = await drive.files.get({ fileId, fields: "name,mimeType,size,trashed" });
+    if (file.trashed || !file.mimeType?.startsWith("video/")) {
+      throw new Error("That Drive file isn't a video, or it's in the bin. Fix: pick a video file.");
+    }
+    const size = Number(file.size);
+    if (!Number.isSafeInteger(size) || size <= 0) throw new Error(`“${file.name}” has no readable size in Drive. Fix: download it to your phone and add it with Phone files.`);
+    if (size > maxBytes) {
+      throw new Error(`“${file.name}” is ${Math.round(size / 1e6)} MB, over the ${Math.round(maxBytes / 1e6)} MB limit for compressing from Drive. Fix: trim it on your phone, then add it with Phone files.`);
+    }
+    const { token } = await client.getAccessToken();
+    if (!token) throw new Error("Google Drive didn't issue an access key. Fix: reconnect Google Drive in Settings.");
+    return { token, expiresAt: client.credentials.expiry_date ?? null, name: file.name ?? "Drive video", mimeType: file.mimeType, size };
+  });
+}
+
 export async function saveReelToDrive(video: Buffer, name: string) {
   return withDriveErrorHandling(async () => {
     const drive = await getDriveClient();

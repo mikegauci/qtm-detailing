@@ -12,6 +12,7 @@ const STEPS: Record<string, string> = {
   render: "Rendering the reel",
   "drive-list": "Opening Google Drive",
   "drive-import": "Importing from Google Drive",
+  "drive-stream": "Opening the Drive video",
   "drive-save": "Saving to Google Drive",
 };
 

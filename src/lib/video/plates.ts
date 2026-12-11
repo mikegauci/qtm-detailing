@@ -2,6 +2,7 @@ import OpenAI from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import { z } from "zod";
 import type { BlurBox } from "./project";
+import { falProblem } from "./animation";
 
 export type PlateFrame = { t: number | null; jpeg: string; width: number; height: number };
 export type PlateResult = { boxes: BlurBox[]; cost: number; detector: "fal" | "openai" };
@@ -32,7 +33,7 @@ async function detectWithFal(frames: PlateFrame[]): Promise<PlateResult> {
       cache: "no-store",
       signal: AbortSignal.timeout(30_000),
     });
-    if (!response.ok) throw new Error("fal.ai couldn't check this shot for number plates.");
+    if (!response.ok) throw new Error(`Number-plate check: ${falProblem(response.status)}`);
     const data = await response.json();
     const found: { x?: number; y?: number; w?: number; h?: number }[] = data?.results?.bboxes ?? [];
     for (const raw of found) {
@@ -100,5 +101,5 @@ export function plateDetectionAvailable() {
 export async function detectPlates(frames: PlateFrame[]): Promise<PlateResult> {
   if (process.env.FAL_KEY) return detectWithFal(frames);
   if (process.env.OPENAI_API_KEY) return detectWithOpenAi(frames);
-  throw new Error("Set FAL_KEY or OPENAI_API_KEY to find number plates automatically.");
+  throw new Error("Automatic plate detection isn't set up. Fix: add FAL_KEY or OPENAI_API_KEY in Vercel, or draw blur boxes by hand.");
 }

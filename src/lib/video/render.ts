@@ -123,6 +123,25 @@ async function normalizeClip(binary: string, clip: RenderClip, source: Buffer, f
   return dest;
 }
 
+/** Turn an ffmpeg or sharp failure into a message that names the clip and says what to do. */
+function clipProblem(error: unknown, clip: Pick<Clip, "kind" | "name">, index: number) {
+  const label = `${clip.kind === "image" ? "Photo" : "Clip"} ${index + 1} “${clip.name}”`;
+  const failure = error as { killed?: boolean; signal?: string; stderr?: string | Buffer; message?: string };
+  const stderr = String(failure.stderr ?? "");
+  const detail = (stderr.trim().split("\n").at(-1) || failure.message || "").replace(/\/tmp\/\S+/g, "").slice(0, 160);
+  if (failure.killed || failure.signal === "SIGTERM") {
+    return `${label} took too long to process. Fix: shorten its duration or remove it, then render again.`;
+  }
+  if (/Invalid data|moov atom not found|could not find codec|Unsupported codec|does not contain any stream/i.test(stderr)) {
+    return `${label} is damaged or in a format the server can't read. Fix: re-export it from your phone as MP4 (H.264), or remove it.`;
+  }
+  if (clip.kind === "image" && /unsupported image format|heif|Input buffer/i.test(detail)) {
+    return `${label} is in a photo format the server can't read (often HEIC). Fix: save it as JPEG on your phone and add it again.`;
+  }
+  if (error instanceof Error && /Fix:/.test(error.message)) return `${label}: ${error.message}`;
+  return `${label} couldn't be processed (${detail || "unknown error"}). Fix: remove it from the timeline or add it again.`;
+}
+
 export async function renderVideo(project: Project, load: (asset: string) => Promise<Buffer>) {
   const folder = await mkdtemp(join(tmpdir(), "qtm-reel-"));
   const effects = project.effects;
@@ -130,20 +149,31 @@ export async function renderVideo(project: Project, load: (asset: string) => Pro
     const binary = await videoEncoder();
     const clips: string[] = [];
     for (const [index, clip] of project.clips.entries()) {
+      let source: Buffer;
+      try {
+        source = await load(clip.asset);
+      } catch (error) {
+        throw new Error(`${clip.kind === "image" ? "Photo" : "Clip"} ${index + 1} “${clip.name}” couldn't be downloaded from storage${error instanceof Error ? ` (${error.message.split(". Fix:")[0]})` : ""}. Fix: remove it and add it again.`);
+      }
       const enhance = canEnhance(project, clip);
       let transition = clip.transition;
       if ((transition === "flash" && !effects.flash) || (transition === "whip" && !effects.whip)) transition = "cut";
       const speed = (clip.speed === "slow" && !effects.slowMo) || ((clip.speed === "fast" || clip.speed === "ramp") && !effects.speedRamp)
         ? "normal" : clip.speed;
-      clips.push(await normalizeClip(binary, {
-        ...clip, transition, speed: clip.kind === "image" ? "normal" : speed,
-        punch: clip.punch && effects.punchIn,
-        shake: clip.shake && effects.shake,
-        brightness: enhance ? clip.brightness : 0,
-        grade: enhance && effects.grade,
-      }, await load(clip.asset), folder, index));
+      try {
+        clips.push(await normalizeClip(binary, {
+          ...clip, transition, speed: clip.kind === "image" ? "normal" : speed,
+          punch: clip.punch && effects.punchIn,
+          shake: clip.shake && effects.shake,
+          brightness: enhance ? clip.brightness : 0,
+          grade: enhance && effects.grade,
+        }, source, folder, index));
+      } catch (error) {
+        console.error("QTM clip render failed", index, error);
+        throw new Error(clipProblem(error, clip, index));
+      }
     }
-    if (project.logo) {
+    if (project.logo) try {
       const logo = await sharp(join(process.cwd(), "public", "qtm-logo.png"))
         .resize({ width: 420, height: 330, fit: "inside" }).png().toBuffer();
       const outCard = await sharp({ create: { width, height, channels: 3, background: "#08090b" } })
@@ -152,14 +182,22 @@ export async function renderVideo(project: Project, load: (asset: string) => Pro
         kind: "image", start: 0, length: LOGO_SECONDS, motion: false, brightness: 0,
         transition: "cut", speed: "normal", punch: false, shake: false, grade: false, blur: [],
       }, outCard, folder, clips.length));
+    } catch (error) {
+      console.error("QTM end card failed", error);
+      throw new Error("The QTM end card couldn't be made. Fix: untick QTM Detailing end card and render again.");
     }
     const manifest = join(folder, "timeline.txt");
     await writeFile(manifest, clips.map((_, index) => `file 'clip-${index}.mp4'`).join("\n"));
     const output = join(folder, "qtm-reel.mp4");
-    await execFfmpeg(binary, [
-      "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "1",
-      "-i", manifest, "-c", "copy", "-movflags", "+faststart", output,
-    ], { timeout: 20_000 });
+    try {
+      await execFfmpeg(binary, [
+        "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "1",
+        "-i", manifest, "-c", "copy", "-movflags", "+faststart", output,
+      ], { timeout: 20_000 });
+    } catch (error) {
+      console.error("QTM concat failed", error);
+      throw new Error("The clips rendered but couldn't be joined into one video. Fix: render again; if it repeats, remove the last clip you added.");
+    }
     return await readFile(output);
   } finally {
     await rm(folder, { force: true, recursive: true });

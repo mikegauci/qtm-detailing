@@ -72,7 +72,7 @@ export type DraftFrame = { id: string; at: number | null; jpeg: string };
 export type PlanResult = { project: Project; note: string; removed: Removed[]; animate: string[]; cost: number };
 
 function fallbackPlan(project: Project, command?: string): PlanResult {
-  if (command) throw new Error("Set OPENAI_API_KEY to enable typed edits.");
+  if (command) throw new Error("Typed edits need OpenAI, which isn't set up. Fix: add OPENAI_API_KEY in Vercel (Settings → Environment Variables) and redeploy.");
   const clips = snapToBeats(fitDuration(project.clips, 20 - (project.logo ? LOGO_SECONDS : 0)).map((clip) => ({
     ...clip, motion: clip.kind === "image", transition: "cut" as const,
   })));
@@ -119,7 +119,7 @@ export async function planProject(project: Project, selected: string | null, com
   });
   const cost = usageCost(result.usage);
   const plan = result.output_parsed;
-  if (!plan) throw new Error("AI could not create an edit for this request.");
+  if (!plan) throw new Error("The AI didn't return an edit (its reply was cut off or refused). Fix: try again; for typed edits, rephrase the request more simply.");
 
   const clipsById = new Map(project.clips.map((clip) => [clip.id, clip]));
   const patches = new Map(plan.clips.filter((patch) => clipsById.has(patch.id)).map((patch) => [patch.id, patch]));

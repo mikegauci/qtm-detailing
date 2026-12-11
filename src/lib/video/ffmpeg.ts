@@ -13,10 +13,10 @@ export async function videoEncoder() {
 }
 
 export function videoSourceFormat(buffer: Buffer) {
-  if (buffer.length < 12) throw new Error("A video file is empty or incomplete.");
+  if (buffer.length < 12) throw new Error("A video file is empty or only partly uploaded. Fix: remove it and add it again.");
   if (buffer.subarray(4, 8).toString() === "ftyp") return "mov";
   if (buffer.readUInt32BE(0) === 0x1a45dfa3) return "matroska";
-  throw new Error("Use an MP4, MOV or WebM video file.");
+  throw new Error("A video isn't MP4, MOV or WebM. Fix: re-export it from your phone as MP4 and add it again.");
 }
 
 export async function makeVideoThumbnail(source: Buffer) {

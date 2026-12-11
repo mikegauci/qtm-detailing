@@ -98,7 +98,7 @@ async function getAuthenticatedOAuthClient() {
   const stored = await loadStoredTokens();
 
   if (!stored?.access_token) {
-    throw new Error("Google Drive is not connected.");
+    throw new Error("Google Drive is not connected. Fix: connect it in Settings → Google Drive.");
   }
 
   client.setCredentials({
@@ -354,11 +354,11 @@ export async function downloadReelDriveFile(fileId: string, maxBytes: number) {
     const drive = await getDriveClient();
     const { data: file } = await drive.files.get({ fileId, fields: "name,mimeType,size,trashed" });
     if (file.trashed || !file.mimeType || !/^(image|video)\//.test(file.mimeType)) {
-      throw new Error("Choose a photo or video from Google Drive.");
+      throw new Error("That Drive file isn't a photo or video, or it's in the bin. Fix: pick a photo or video file.");
     }
     const size = Number(file.size);
     if (!Number.isSafeInteger(size) || size <= 0 || size > maxBytes) {
-      throw new Error("Choose a Drive file under 50 MB.");
+      throw new Error(`“${file.name}” is ${Number.isSafeInteger(size) ? `${Math.round(size / 1e6)} MB` : "an unknown size"}, over the 50 MB Drive import limit. Fix: download it to your phone and add it with Phone files, which compresses it first.`);
     }
     return { data: await downloadFile(fileId), name: file.name ?? "Drive media", mimeType: file.mimeType };
   });
@@ -376,7 +376,7 @@ export async function saveReelToDrive(video: Buffer, name: string) {
       return result.data;
     } catch (error) {
       if ((error as { response?: { status?: number } }).response?.status === 403) {
-        throw new Error("Reconnect Google Drive in Settings to grant permission to save videos.");
+        throw new Error("Google Drive didn't allow saving videos. Fix: reconnect Google Drive in Settings → Google Drive and allow access when asked.");
       }
       throw error;
     }

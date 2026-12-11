@@ -239,6 +239,18 @@ async function waitForAnimation(ticket: { id: string; signature: string }) {
   throw new Error("fal.ai hadn't finished the photo animation after 6 minutes. Fix: try again later, or use Gentle photo zoom.");
 }
 
+/** Only called from event handlers; kept outside the component so render stays pure. */
+function timestamp() {
+  return Date.now();
+}
+
+function formatRemaining(seconds: number) {
+  if (seconds < 10) return "a few seconds";
+  if (seconds < 60) return `${Math.round(seconds / 5) * 5} seconds`;
+  const minutes = Math.round(seconds / 60);
+  return minutes === 1 ? "1 minute" : `${minutes} minutes`;
+}
+
 function megabytes(bytes: number) {
   return `${Math.round(bytes / 1e6)} MB`;
 }
@@ -357,6 +369,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [historySize, setHistorySize] = useState(0);
   const [creatingReel, setCreatingReel] = useState(false);
   const [review, setReview] = useState<Review | null>(null);
+  const [progress, setProgress] = useState<{ fraction: number; remaining: number | null } | null>(null);
   // Shown until the owner turns it off; the choice is remembered on this device.
   const guide = useSyncExternalStore(subscribeGuide, () => localStorage.getItem(GUIDE_KEY) !== "off", () => false);
   function toggleGuide(on: boolean) {
@@ -545,11 +558,11 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setNote("");
     try { await work(); }
     catch (reason) { setError(reason instanceof Error ? reason.message : `${label.replace(/…$/, "")} failed for an unknown reason. Fix: try again; if it repeats, reload the page.`); }
-    finally { setBusy(""); }
+    finally { setBusy(""); setProgress(null); }
   }
 
   function change(update: (value: Project) => Project, checkpoint = false) {
-    const now = Date.now();
+    const now = timestamp();
     // Slider drags fire many changes; keep one undo step per burst.
     if (checkpoint || now - lastHistoryPush.current > 800) {
       history.current = [...history.current, latest.current].slice(-HISTORY_LIMIT);
@@ -615,6 +628,54 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setSelectedId(clip.id);
   }
 
+  /** Upload a ready file straight to storage and put it on the timeline. */
+  async function storeFile(file: File, kind: Clip["kind"]) {
+    const { asset, url } = await api<Asset>("upload", {});
+    let uploaded: Response;
+    try {
+      uploaded = await fetch(url, { method: "PUT", headers: { "Content-Type": file.type }, body: file });
+    } catch {
+      throw new Error(OFFLINE);
+    }
+    if (!uploaded.ok) {
+      throw new Error(uploaded.status === 413
+        ? "storage refused the file as too large. Fix: trim it on your phone and add it again."
+        : `storage refused the upload (HTTP ${uploaded.status}). Fix: reload the page and try again.`);
+    }
+    const signed = await api<{ url: string }>("sign", { asset });
+    await addMedia({ asset, url: signed.url }, file.name, kind);
+  }
+
+  /** Report compression progress with an estimate of the time left, based on the speed so far. */
+  function trackProgress(label: string) {
+    setBusy(label);
+    setProgress({ fraction: 0, remaining: null });
+    const started = timestamp();
+    return (fraction: number) => {
+      const elapsed = (timestamp() - started) / 1000;
+      setProgress({ fraction, remaining: fraction > 0.03 && elapsed > 2 ? elapsed * (1 - fraction) / fraction : null });
+    };
+  }
+
+  /** Drive videos over 50 MB: stream them into the browser, compress them here, then upload the small copy. */
+  async function importLargeDriveVideo(file: DriveFile) {
+    setBusy(`Opening “${file.name}” from Drive…`);
+    const access = await api<{ token: string; name: string; size: number }>("drive-stream", { id: file.id });
+    const { compressDriveVideo } = await import("@/lib/video/compress");
+    let compressed: File;
+    try {
+      compressed = await compressDriveVideo({ id: file.id, token: access.token, name: access.name },
+        trackProgress(`Downloading and compressing “${access.name}”. Keep this screen on.`));
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "compressing failed for an unknown reason. Fix: try again.";
+      throw new Error(`“${access.name}” couldn't be compressed: ${message.charAt(0).toLowerCase() + message.slice(1)}`);
+    }
+    setProgress(null);
+    setBusy(`Uploading “${access.name}”…`);
+    await storeFile(compressed, "video");
+    return `“${access.name}” was ${megabytes(access.size)} in Drive, so it was compressed to ${megabytes(compressed.size)} on this phone.`;
+  }
+
   async function upload(files: File[]) {
     const available = MAX_CLIPS - project.clips.length;
     const list = files.slice(0, available);
@@ -637,13 +698,19 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
           setBusy(`Preparing video ${step}…`);
           try {
             const { prepareVideo } = await import("@/lib/video/compress");
-            const result = await prepareVideo(original, (fraction) => setBusy(`Compressing video ${step}… ${Math.round(fraction * 100)}%`));
+            let report: ((fraction: number) => void) | null = null;
+            const result = await prepareVideo(original, (fraction) => {
+              report ??= trackProgress(`Compressing video ${step}. Keep this screen on.`);
+              report(fraction);
+            });
+            setProgress(null);
             file = result.file;
             if (result.compressed) {
               setBusy(`Uploading ${step}`);
               if (original.size > MAX_FILE_BYTES) compressed.push(`“${original.name}” was ${megabytes(original.size)}, over the 50 MB limit, so it was compressed to ${megabytes(file.size)}.`);
             }
           } catch (reason) {
+            setProgress(null);
             // A file the browser can't convert may still be usable as it is.
             if (original.size > MAX_FILE_BYTES) throw reason;
           }
@@ -651,15 +718,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         if (file.size > MAX_FILE_BYTES) {
           throw new Error(`it's ${megabytes(file.size)}, over the 50 MB limit${kind === "image" ? "" : " and this browser couldn't compress it"}. Fix: ${kind === "image" ? "send it to yourself as a smaller photo (or screenshot it)" : "trim it on your phone, or export it at 1080p"} and add it again.`);
         }
-        const { asset, url } = await api<Asset>("upload", {});
-        const uploaded = await fetch(url, { method: "PUT", headers: { "Content-Type": file.type }, body: file });
-        if (!uploaded.ok) {
-          throw new Error(uploaded.status === 413
-            ? "storage refused the file as too large. Fix: trim it on your phone and add it again."
-            : `storage refused the upload (HTTP ${uploaded.status}). Fix: reload the page and try again.`);
-        }
-        const signed = await api<{ url: string }>("sign", { asset });
-        await addMedia({ asset, url: signed.url }, file.name, kind);
+        await storeFile(file, kind);
       } catch (reason) {
         const message = reason instanceof Error ? reason.message : "the upload failed for an unknown reason. Fix: try again.";
         problems.push(`“${original.name}” wasn't added: ${message === OFFLINE ? "the upload lost connection. Fix: check your signal or Wi-Fi, then add it again." : message.charAt(0).toLowerCase() + message.slice(1)}`);
@@ -858,29 +917,40 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   }
 
   return <div className="space-y-4 pb-8" aria-busy={locked}>
-    <header className="flex flex-wrap items-end justify-between gap-3">
-      <div>
+    <header className="space-y-1">
+      <div className="flex items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Video Editor</h1>
-        <p className="mt-1 text-sm text-zinc-400">Import your media and tap Create AI reel. New here? Switch on the guide.</p>
-      </div>
-      <div className="flex flex-col items-end gap-1.5">
         <button type="button" role="switch" aria-checked={guide} onClick={() => toggleGuide(!guide)}
-          className="inline-flex min-h-11 items-center gap-2 rounded-full border border-white/15 bg-white/5 py-1 pr-1 pl-3 text-sm text-zinc-200 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-violet-400">
+          className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-full border border-white/15 bg-white/5 py-1 pr-1 pl-3 text-sm text-zinc-200 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-violet-400">
           Guide
           <span className={`relative h-6 w-10 rounded-full transition ${guide ? "bg-violet-500" : "bg-zinc-600"}`} aria-hidden="true">
             <span className={`absolute top-0.5 size-5 rounded-full bg-white transition-all ${guide ? "left-[18px]" : "left-0.5"}`} />
           </span>
         </button>
-        {costs && <p className="text-xs tabular-nums text-zinc-400" aria-label="AI spend">
-          This reel <span className="font-medium text-white">{formatUsd(costs.reel)}</span> of {formatUsd(REEL_BUDGET_USD)}
-          <span className="mx-1.5">·</span>This month <span className="font-medium text-white">{formatUsd(costs.month)}</span>
-        </p>}
       </div>
+      <p className="text-sm text-zinc-400">Import your media and tap Create AI reel. New here? Switch on the guide.</p>
+      {costs && <p className="text-xs tabular-nums text-zinc-400" aria-label="AI spend">
+        This reel <span className="font-medium text-white">{formatUsd(costs.reel)}</span> of {formatUsd(REEL_BUDGET_USD)}
+        <span className="mx-1.5">·</span>This month <span className="font-medium text-white">{formatUsd(costs.month)}</span>
+      </p>}
     </header>
     {guide && !review && <EditorGuide onClose={() => toggleGuide(false)} />}
-    {(busy || animation || note || error) && <div role={error ? "alert" : "status"} className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${error ? "border-red-400/40 text-red-200" : "border-white/10 text-zinc-200"}`}>
-      {(busy || animation) && <LoaderCircle className="size-4 shrink-0 animate-spin" />}
-      {error || busy || (animation && "Animating the photo with fal.ai…") || note}
+    {(busy || animation || note || error) && <div role={error ? "alert" : "status"}
+      className={`rounded-lg border px-3 py-2 text-sm ${error ? "border-red-400/40 text-red-200" : "border-white/10 text-zinc-200"} ${progress ? "fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top))] z-40 mx-auto max-w-lg bg-[#15151b]/95 shadow-2xl shadow-black/60 backdrop-blur" : ""}`}>
+      <div className="flex items-center gap-2">
+        {(busy || animation) && <LoaderCircle className="size-4 shrink-0 animate-spin" />}
+        <span className="min-w-0">{error || busy || (animation && "Animating the photo with fal.ai…") || note}</span>
+      </div>
+      {progress && !error && <div className="mt-2">
+        <div className="h-2 overflow-hidden rounded-full bg-white/10" role="progressbar" aria-label="Compression progress"
+          aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress.fraction * 100)}>
+          <div className="h-full rounded-full bg-gradient-to-r from-violet-500 to-fuchsia-500 transition-[width] duration-500" style={{ width: `${Math.max(2, progress.fraction * 100)}%` }} />
+        </div>
+        <p className="mt-1 flex justify-between text-xs tabular-nums text-zinc-400">
+          <span>{Math.round(progress.fraction * 100)}%</span>
+          <span>{progress.remaining === null ? "Estimating time…" : `About ${formatRemaining(progress.remaining)} left`}</span>
+        </p>
+      </div>}
     </div>}
     {report && <section role="status" className="space-y-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-3 text-sm sm:p-4" aria-label="Reel generated">
       <div className="flex items-start justify-between gap-2">
@@ -940,7 +1010,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
             ? <button className={button} disabled={locked} aria-expanded={Boolean(drive)} onClick={() => drive ? setDrive(null) : void run("Opening Drive…", () => browse([]))}><FolderOpen className="size-4" /> Google Drive</button>
             : <Link className={button} href="/admin/settings/google-drive"><FolderOpen className="size-4" /> Connect Drive</Link>}
         </div>
-        <p className="mt-2 text-center text-xs text-zinc-500">Phone videos over 50 MB are compressed automatically before upload. Drive files must be under 50 MB.</p>
+        <p className="mt-2 text-center text-xs text-zinc-500">Videos over 50 MB, from your phone or Drive, are compressed on this device before upload.</p>
         {drive && <div className="mt-3 space-y-1 rounded-lg border border-white/10 p-2" aria-label="Google Drive files">
           <div className="flex items-center justify-between gap-2 px-1 text-sm">
             <span className="truncate">{folderTrail.at(-1)?.name ?? "QTM Drive media"}</span>
@@ -959,8 +1029,13 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                   disabled={locked || (!folder && project.clips.length >= MAX_CLIPS)}
                   onClick={() => void run("Opening Drive media…", async () => {
                     if (folder) return browse([...folderTrail, file]);
+                    if (tooLarge && kind === "video") {
+                      const message = await importLargeDriveVideo(file);
+                      setNote(message);
+                      return;
+                    }
                     if (tooLarge) {
-                      throw new Error(`“${file.name}” is ${megabytes(Number(file.size))}, over the 50 MB limit for Drive imports. Fix: download it to your phone from the Drive app, then add it with Phone files; the editor compresses it automatically.`);
+                      throw new Error(`“${file.name}” is ${megabytes(Number(file.size))}, over the 50 MB limit for Drive photos. Fix: download it to your phone from the Drive app, then add it with Phone files.`);
                     }
                     const imported = await api<Asset & { name: string; kind: Clip["kind"] }>("drive-import", { id: file.id });
                     await addMedia(imported, imported.name, imported.kind);
@@ -970,7 +1045,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                       ? <span className="grid h-full place-items-center text-zinc-400"><FolderOpen className="size-7" /></span>
                       : <DriveThumbnail fileId={file.id} name={file.name} kind={kind} decorative />}
                     {kind === "video" && <span className="absolute right-1 bottom-1 grid size-6 place-items-center rounded bg-black/75"><Clapperboard className="size-3.5" /></span>}
-                    {!folder && tooLarge && <span className="absolute inset-x-1 top-1 rounded bg-amber-500/90 px-1 py-0.5 text-center text-[10px] font-semibold text-black">Over 50 MB</span>}
+                    {!folder && tooLarge && <span className={`absolute inset-x-1 top-1 rounded px-1 py-0.5 text-center text-[10px] font-semibold text-black ${kind === "video" ? "bg-sky-400/90" : "bg-amber-500/90"}`}>
+                      {kind === "video" ? `${megabytes(Number(file.size))} · will compress` : "Over 50 MB"}</span>}
                   </span>
                   <span className="block truncate px-1.5 py-1.5 text-xs sm:px-2" aria-hidden="true">{file.name}</span>
                 </button>

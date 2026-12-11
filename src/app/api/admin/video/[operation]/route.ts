@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { requireAdmin } from "@/lib/supabase/admin";
-import { downloadReelDriveFile, findFolderByPath, getDriveRootFolderName, listReelDriveFiles, saveReelToDrive } from "@/lib/google-drive";
+import { downloadReelDriveFile, findFolderByPath, getDriveVideoAccess, getDriveRootFolderName, listReelDriveFiles, saveReelToDrive } from "@/lib/google-drive";
 import { ANIMATION_COST_USD, assetId, BUCKET, canEnhance, MAX_FILE_BYTES, projectSchema, exceedsReelLimit, REEL_BUDGET_USD, formatUsd } from "@/lib/video/project";
 import { planProject } from "@/lib/video/planning";
 import { suggestMusic } from "@/lib/video/music";
@@ -13,6 +13,7 @@ import { describeError, describeZodError } from "@/lib/video/errors";
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
+const MAX_DRIVE_STREAM_BYTES = 600_000_000;
 const driveId = z.string().regex(/^[A-Za-z0-9_-]{1,160}$/);
 const assetBody = z.object({ asset: assetId });
 const projectBody = z.object({ project: projectSchema });
@@ -89,6 +90,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
         const file = await downloadReelDriveFile(id, MAX_FILE_BYTES);
         const media = await store(file.data, file.mimeType);
         return ok({ ...media, name: file.name, kind: file.mimeType.startsWith("image/") ? "image" : "video" });
+      }
+      case "drive-stream": {
+        // Videos over 50 MB are compressed in the browser, which streams them from Drive itself.
+        const { id } = z.object({ id: driveId }).parse(body);
+        return ok(await getDriveVideoAccess(id, MAX_DRIVE_STREAM_BYTES));
       }
       case "costs": {
         const { reel } = z.object({ reel: assetId.optional() }).parse(body);

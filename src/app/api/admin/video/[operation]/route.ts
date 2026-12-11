@@ -93,7 +93,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
           frames: z.array(z.object({
             id: assetId,
             at: z.number().min(0).max(3600).nullable(),
-            jpeg: z.string().max(60_000).regex(/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/),
+            jpeg: z.string().max(150_000).regex(/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/),
           })).max(48).optional(),
         }).parse(body);
         if (!project.clips.length) throw new Error("Add at least one clip or photo.");
@@ -108,7 +108,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
             t: z.number().min(0).max(3600).nullable(),
             width: z.number().int().min(16).max(2048),
             height: z.number().int().min(16).max(2048),
-            jpeg: z.string().max(250_000).regex(/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/),
+            jpeg: z.string().max(600_000).regex(/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/),
           })).min(1).max(8),
         }).parse(body);
         const before = await spend(reel);
@@ -171,7 +171,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
         return Response.json({ error: "Unknown video operation." }, { status: 404 });
     }
   } catch (error) {
-    if (error instanceof z.ZodError) return Response.json({ error: "Check the video settings and try again." }, { status: 400 });
+    if (error instanceof z.ZodError) {
+      console.error(`QTM video ${operation} request rejected`, error.issues.slice(0, 5).map((issue) => `${issue.path.join(".")}: ${issue.message}`));
+      return Response.json({ error: "Check the video settings and try again." }, { status: 400 });
+    }
     const text = error instanceof Error ? error.message : "";
     const expected = text && !/http|\b[\da-f]{24,}\b/i.test(text) && text.length <= 165;
     return Response.json({ error: expected ? text : "The video operation failed. Try again." }, { status: 400 });

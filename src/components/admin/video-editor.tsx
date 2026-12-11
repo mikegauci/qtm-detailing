@@ -107,7 +107,10 @@ function snapshotSized(source: HTMLImageElement | HTMLVideoElement, maxSide: num
   const context = canvas.getContext("2d");
   if (!context) return null;
   context.drawImage(source, 0, 0, canvas.width, canvas.height);
-  return { jpeg: canvas.toDataURL("image/jpeg", quality), width: canvas.width, height: canvas.height };
+  // Busy, detailed photos compress poorly; step the quality down to stay well inside the request limits.
+  let jpeg = canvas.toDataURL("image/jpeg", quality);
+  for (let next = quality - 0.12; jpeg.length > maxSide * 300 && next > 0.3; next -= 0.12) jpeg = canvas.toDataURL("image/jpeg", next);
+  return { jpeg, width: canvas.width, height: canvas.height };
 }
 
 /** Larger frames across the part of each shot that is used, for number-plate detection. */
@@ -553,18 +556,33 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     const available = MAX_CLIPS - project.clips.length;
     const list = files.slice(0, available);
     const problems: string[] = [];
-    for (const [index, file] of list.entries()) {
-      setBusy(`Uploading ${index + 1} of ${list.length}`);
+    for (const [index, original] of list.entries()) {
+      const step = `${index + 1} of ${list.length}`;
+      setBusy(`Uploading ${step}`);
       try {
-        const kind = file.type.startsWith("image/") ? "image" : file.type.startsWith("video/") ? "video" : null;
-        if (!kind || file.size === 0 || file.size > MAX_FILE_BYTES) throw new Error("Choose a photo or video under 50 MB.");
+        const kind = original.type.startsWith("image/") ? "image" : original.type.startsWith("video/") ? "video" : null;
+        if (!kind || original.size === 0) throw new Error("Choose a photo or video.");
+        let file = original;
+        if (kind === "video") {
+          setBusy(`Preparing video ${step}…`);
+          try {
+            const { prepareVideo } = await import("@/lib/video/compress");
+            const result = await prepareVideo(original, (fraction) => setBusy(`Compressing video ${step}… ${Math.round(fraction * 100)}%`));
+            file = result.file;
+            if (result.compressed) setBusy(`Uploading ${step}`);
+          } catch (reason) {
+            // A file the browser can't convert may still be usable as it is.
+            if (original.size > MAX_FILE_BYTES) throw reason;
+          }
+        }
+        if (file.size > MAX_FILE_BYTES) throw new Error("Choose a photo or video under 50 MB.");
         const { asset, url } = await api<Asset>("upload", {});
         const uploaded = await fetch(url, { method: "PUT", headers: { "Content-Type": file.type }, body: file });
         if (!uploaded.ok) throw new Error("Upload failed. Check your connection.");
         const signed = await api<{ url: string }>("sign", { asset });
         await addMedia({ asset, url: signed.url }, file.name, kind);
       } catch (reason) {
-        problems.push(`${file.name}: ${reason instanceof Error ? reason.message : "Upload failed."}`);
+        problems.push(`${original.name}: ${reason instanceof Error ? reason.message : "Upload failed."}`);
       }
     }
     if (files.length > available) problems.push(`A reel can contain up to ${MAX_CLIPS} clips.`);

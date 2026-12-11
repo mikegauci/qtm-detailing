@@ -173,7 +173,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
       case "drive-save": {
         const { asset } = assetBody.parse(body);
         const { data } = await bucket.info(path(asset));
-        if (data?.contentType !== "video/mp4") throw new Error("There's no rendered reel to save. Fix: tap Render MP4 first, then Save to Drive.");
+        if (data?.contentType !== "video/mp4") throw new Error("There's no rendered reel to save. Fix: tap Export first, then Save to Drive.");
         return ok(await saveReelToDrive(await read(asset), `QTM Reel ${asset.slice(0, 8)}.mp4`));
       }
       default:

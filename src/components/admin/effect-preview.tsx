@@ -4,16 +4,9 @@ import { useEffect, useRef } from "react";
 import { Check } from "lucide-react";
 import type { Effect } from "@/lib/video/project";
 
-/** A stand-in shot for when no media has been imported yet. */
-const SAMPLE = `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 160">
-<defs><linearGradient id="s" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3b2a63"/><stop offset=".6" stop-color="#14141c"/></linearGradient>
-<linearGradient id="c" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#9aa4b5"/><stop offset=".5" stop-color="#eef2f7"/><stop offset="1" stop-color="#7d8798"/></linearGradient></defs>
-<rect width="90" height="160" fill="url(#s)"/><rect y="112" width="90" height="48" fill="#202028"/>
-<path d="M8 104c2-9 9-12 18-14l10-10c4-3 8-4 13-4h10c5 0 9 2 12 6l6 8c7 1 11 4 12 10v8H8z" fill="url(#c)"/>
-<path d="M39 82h9v9H33zM51 82h7c3 0 5 1 7 4l3 5H51z" fill="#28324a"/>
-<circle cx="25" cy="111" r="8" fill="#111"/><circle cx="25" cy="111" r="4" fill="#777"/>
-<circle cx="70" cy="111" r="8" fill="#111"/><circle cx="70" cy="111" r="4" fill="#777"/>
-<rect x="40" y="100" width="12" height="4" rx="1" fill="#f5d90a"/></svg>`)}`;
+/** Stand-in shots (the QTM NSX) for when no media has been imported yet. */
+const SAMPLE = "/video-editor/nsx-side.jpg";
+const SAMPLE_SECOND = "/video-editor/nsx-front.jpg";
 
 const DESCRIPTIONS: Record<Effect, string> = {
   punchIn: "Quick zoom into the shot",
@@ -78,7 +71,7 @@ export function EffectCard({ effect, label, on, disabled, note, first, second, v
   first?: string; second?: string; video?: string; onToggle: () => void;
 }) {
   const a = first ?? SAMPLE;
-  const b = second ?? first ?? SAMPLE;
+  const b = second ?? (first ? first : SAMPLE_SECOND);
   const speed = effect === "slowMo" || effect === "speedRamp";
   const twoShots = effect === "flash" || effect === "whip" || effect === "grade";
   return <button type="button" aria-pressed={on} disabled={disabled} onClick={onToggle}

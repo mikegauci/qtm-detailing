@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import Link from "next/link";
 import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, arrayMove, horizontalListSortingStrategy, sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import {
   ArrowLeft, ArrowRight, CircleCheck, Clapperboard, Download, FolderOpen, GripHorizontal, ImageIcon, ImagePlus,
-  LoaderCircle, Music2, Share2, Sparkles, Trash2, Undo2, Upload, Video, X,
+  LoaderCircle, Music2, Play, Share2, Sparkles, Trash2, Undo2, Upload, Video, X,
 } from "lucide-react";
 import {
   ANIMATION_COST_USD, EFFECTS, EFFECT_LABELS, ENHANCING_EFFECTS, MAX_BLUR_BOXES, MAX_CLIPS, MAX_FILE_BYTES, MIN_CLIP_SECONDS,
@@ -17,10 +17,10 @@ import {
 import { DriveThumbnail } from "@/components/admin/drive-thumbnail";
 import { useSortableRow } from "@/components/admin/sortable-row";
 import { EffectCard, EffectStyles } from "@/components/admin/effect-preview";
+import { EditorGuide } from "@/components/admin/editor-guide";
 import { PlateReview, groupPlates, type PlateDecision, type PlateReviewItem } from "@/components/admin/plate-review";
 
 const button = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-white/15 bg-white/5 px-3 text-sm font-medium text-white transition hover:bg-white/10 active:scale-[.98] disabled:pointer-events-none disabled:opacity-40";
-const primary = button + " border-violet-400/50 bg-violet-500/25 hover:bg-violet-500/40";
 const input = "min-h-11 w-full rounded-lg border border-white/15 bg-black/25 px-3 text-base text-white placeholder:text-zinc-500";
 const panel = "min-w-0 rounded-xl border border-white/10 bg-[#15151b]";
 
@@ -44,6 +44,16 @@ const ROLE_STYLES: Record<Role, string> = {
   after: "bg-emerald-400/20 text-emerald-200",
 };
 const MAX_FRAMES = 48;
+const GUIDE_KEY = "qtm-video-guide";
+function subscribeGuide(callback: () => void) {
+  window.addEventListener(GUIDE_KEY, callback);
+  window.addEventListener("storage", callback);
+  return () => {
+    window.removeEventListener(GUIDE_KEY, callback);
+    window.removeEventListener("storage", callback);
+  };
+}
+const wide = "inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl px-4 text-base font-semibold text-white transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-300 disabled:opacity-50";
 const HISTORY_LIMIT = 40;
 
 const OFFLINE = "Couldn't reach the server. Fix: check your phone has signal or Wi-Fi, then try again.";
@@ -347,6 +357,12 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [historySize, setHistorySize] = useState(0);
   const [creatingReel, setCreatingReel] = useState(false);
   const [review, setReview] = useState<Review | null>(null);
+  // Shown until the owner turns it off; the choice is remembered on this device.
+  const guide = useSyncExternalStore(subscribeGuide, () => localStorage.getItem(GUIDE_KEY) !== "off", () => false);
+  function toggleGuide(on: boolean) {
+    localStorage.setItem(GUIDE_KEY, on ? "on" : "off");
+    window.dispatchEvent(new Event(GUIDE_KEY));
+  }
   const urlsRef = useRef(urls);
   useEffect(() => { urlsRef.current = urls; }, [urls]);
   const history = useRef<Project[]>([]);
@@ -744,7 +760,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   async function renderChecked(timeline: Project, reel: string) {
     const checked = timeline.plateCheck === plateSignature(timeline) ? timeline : await checkPlates(timeline, reel);
     if (!checked) {
-      setNote("Render cancelled. Your edit is still on the timeline.");
+      setNote("Export cancelled. Your edit is still on the timeline.");
       return null;
     }
     setBusy("Rendering your reel… Keep this tab open.");
@@ -764,7 +780,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       rendered = await renderChecked({ ...timeline, plateCheck: null }, reel);
     } catch (reason) {
       const detail = reason instanceof Error ? reason.message : "The render failed.";
-      throw new Error(`The AI edit is saved on your timeline. ${detail} Use Render MP4 to retry.`);
+      throw new Error(`The AI edit is saved on your timeline. ${detail} Tap Export to retry.`);
     }
     if (!rendered) return;
     const summary = await api<CostSummary>("costs", { reel }).catch(() => null);
@@ -796,7 +812,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   async function prepareShare() {
     if (!exported) return;
     const response = await fetch(exported.url);
-    if (!response.ok) throw new Error(`The rendered MP4 couldn't be downloaded (HTTP ${response.status}; links expire after an hour). Fix: tap Render MP4 again.`);
+    if (!response.ok) throw new Error(`The rendered MP4 couldn't be downloaded (HTTP ${response.status}; links expire after an hour). Fix: tap Export again.`);
     const file = new File([await response.blob()], "QTM-reel.mp4", { type: "video/mp4" });
     if (!navigator.canShare?.({ files: [file] })) {
       setNote("File sharing is unavailable in this browser. Download the MP4 and open it in Instagram or Edits.");
@@ -845,13 +861,23 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     <header className="flex flex-wrap items-end justify-between gap-3">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Video Editor</h1>
-        <p className="mt-1 text-sm text-zinc-400">Import your media and tap Create AI reel.</p>
+        <p className="mt-1 text-sm text-zinc-400">Import your media and tap Create AI reel. New here? Switch on the guide.</p>
       </div>
-      {costs && <p className="text-xs tabular-nums text-zinc-400" aria-label="AI spend">
-        This reel <span className="font-medium text-white">{formatUsd(costs.reel)}</span> of {formatUsd(REEL_BUDGET_USD)}
-        <span className="mx-1.5">·</span>This month <span className="font-medium text-white">{formatUsd(costs.month)}</span>
-      </p>}
+      <div className="flex flex-col items-end gap-1.5">
+        <button type="button" role="switch" aria-checked={guide} onClick={() => toggleGuide(!guide)}
+          className="inline-flex min-h-11 items-center gap-2 rounded-full border border-white/15 bg-white/5 py-1 pr-1 pl-3 text-sm text-zinc-200 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-violet-400">
+          Guide
+          <span className={`relative h-6 w-10 rounded-full transition ${guide ? "bg-violet-500" : "bg-zinc-600"}`} aria-hidden="true">
+            <span className={`absolute top-0.5 size-5 rounded-full bg-white transition-all ${guide ? "left-[18px]" : "left-0.5"}`} />
+          </span>
+        </button>
+        {costs && <p className="text-xs tabular-nums text-zinc-400" aria-label="AI spend">
+          This reel <span className="font-medium text-white">{formatUsd(costs.reel)}</span> of {formatUsd(REEL_BUDGET_USD)}
+          <span className="mx-1.5">·</span>This month <span className="font-medium text-white">{formatUsd(costs.month)}</span>
+        </p>}
+      </div>
     </header>
+    {guide && !review && <EditorGuide onClose={() => toggleGuide(false)} />}
     {(busy || animation || note || error) && <div role={error ? "alert" : "status"} className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${error ? "border-red-400/40 text-red-200" : "border-white/10 text-zinc-200"}`}>
       {(busy || animation) && <LoaderCircle className="size-4 shrink-0 animate-spin" />}
       {error || busy || (animation && "Animating the photo with fal.ai…") || note}
@@ -903,7 +929,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
           {canDock && dockDismissed && <button type="button" className={`${button} fixed right-3 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-40 bg-[#15151b] shadow-lg sm:right-6`}
             onClick={() => setDockDismissed(false)}><Clapperboard className="size-4" /> Reel preview</button>}
         </div>
-        <div className="mt-4 flex flex-wrap justify-center gap-2">
+        <div className="mt-4 flex flex-wrap justify-center gap-2" data-guide="media">
           <input ref={fileInput} type="file" accept="image/*,video/*" multiple hidden onChange={(event) => {
             const files = Array.from(event.currentTarget.files ?? []);
             event.currentTarget.value = "";
@@ -957,7 +983,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       </section>
 
       <div className="min-w-0 space-y-4">
-        <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Timeline">
+        <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Timeline" data-guide="timeline">
           <header className="flex items-center justify-between gap-2">
             <h2 className="font-medium">Timeline</h2>
             <div className="flex items-center gap-2">
@@ -977,7 +1003,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                 </div>
               </SortableContext>
             </DndContext>
-            <button type="button" disabled={locked}
+            <button type="button" disabled={locked} data-guide="create"
               className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-5 text-sm font-semibold text-white shadow-lg shadow-violet-900/40 transition hover:from-violet-500 hover:to-fuchsia-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-300 disabled:opacity-50 sm:w-auto"
               onClick={() => void run("Starting your reel…", async () => {
                 setCreatingReel(true);
@@ -987,7 +1013,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
               {creatingReel ? "Creating AI reel…" : "Create AI reel"}
             </button>
           </> : <p className="rounded-lg border border-dashed border-white/15 p-3 text-sm text-zinc-400">Choose media to start your timeline.</p>}
-          {selected && <div className="space-y-3 border-t border-white/10 pt-3">
+          {selected && <div className="space-y-3 border-t border-white/10 pt-3" data-guide="clip">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="min-w-0 break-all text-sm font-medium">{selected.name}</h3>
               <div className="flex gap-2">
@@ -1077,13 +1103,13 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
           </div>}
         </section>
 
-        <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Reel style">
+        <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Reel style" data-guide="style">
           <h2 className="font-medium">Reel style</h2>
           <div>
             <p className="text-sm text-zinc-300">Effects the AI can use</p>
-            <p className="mb-2 text-xs text-zinc-500">{previewShots.first ? "Previews use your own shots." : "Previews use a sample car until you add media."} Tap to turn an effect on or off.</p>
+            <p className="mb-2 text-xs text-zinc-500">{previewShots.first ? "Previews use your own shots." : "Previews use the QTM NSX until you add media."} Tap to turn an effect on or off.</p>
             <EffectStyles />
-            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               {EFFECTS.map((effect) => {
                 const needsEnhance = ENHANCING_EFFECTS.includes(effect);
                 const unavailable = (needsEnhance && !project.enhanceAfter) || (effect === "animate" && !animationEnabled);
@@ -1108,7 +1134,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
             <label className="flex min-h-11 items-center gap-2 text-sm"><input className="size-4 accent-violet-400" type="checkbox" checked={project.logo} disabled={locked}
               onChange={(event) => change((current) => ({ ...current, logo: event.target.checked }))} /> QTM Detailing end card</label>
           </div>
-          <form className="flex flex-wrap gap-2" onSubmit={(event) => {
+          <form className="flex flex-wrap gap-2" data-guide="command" onSubmit={(event) => {
             event.preventDefault();
             if (command.trim()) void run("Applying edit…", async () => {
               const result = await applyAiEdit(command.trim());
@@ -1123,43 +1149,48 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       </div>
     </div>
 
-    <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Export reel">
+    <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Export reel" data-guide="export">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="font-medium">Export reel</h2><span className="text-xs text-zinc-400">Silent MP4 · 720 × 1280 · up to 60 seconds</span>
       </div>
       {overRenderLimit && <p className="text-sm text-amber-200">Trim the timeline to 60 seconds or less.</p>}
-      <div className="flex flex-wrap gap-2">
-        <button className={primary} disabled={locked || !project.clips.length || overRenderLimit} onClick={() => void run("Rendering MP4… Keep this tab open.", async () => { await renderChecked(project, reelId); })}><Clapperboard className="size-4" /> Render MP4</button>
+      <div className="grid gap-2">
+        <button className={`${wide} bg-violet-600 hover:bg-violet-500`} disabled={locked || !project.clips.length || overRenderLimit}
+          onClick={() => void run("Exporting your reel… Keep this tab open.", async () => { await renderChecked(project, reelId); })}><Clapperboard className="size-5" /> {exported ? "Export again" : "Export"}</button>
         {exported && <>
-          {!showingExport && !docked && <button className={button} onClick={() => {
+          {!showingExport && !docked && <button className={`${wide} bg-zinc-700 hover:bg-zinc-600`} onClick={() => {
             setPreviewExport(true);
             setDockDismissed(false);
-          }}>Preview MP4</button>}
-          <a className={button} href={download?.toString()}><Download className="size-4" /> Download</a>
-          {driveConnected && <button className={button} disabled={locked || Boolean(driveLink)} onClick={() => void run("Saving to Drive…", async () => {
-            const data = await api<{ id: string; webViewLink?: string }>("drive-save", { asset: exported.asset });
-            setDriveLink(data.webViewLink ?? `https://drive.google.com/open?id=${encodeURIComponent(data.id)}`);
-            setNote("Saved to My Drive.");
-          })}><Upload className="size-4" /> Save to Drive</button>}
-          <button className={button} disabled={locked} onClick={() => {
+          }}><Play className="size-5" /> Preview video</button>}
+          <a className={`${wide} bg-emerald-600 hover:bg-emerald-500`} href={download?.toString()}><Download className="size-5" /> Download</a>
+          <button className={`${wide} bg-gradient-to-r from-pink-600 to-orange-500 hover:from-pink-500 hover:to-orange-400`} disabled={locked} onClick={() => {
             if (!shareFile) return void run("Preparing file to share…", prepareShare);
             void navigator.share({ files: [shareFile] }).catch((reason) => {
               if (reason?.name !== "AbortError") setError(`The share menu failed (${reason?.name ?? "unknown"}). Fix: tap Download, then open the video from Photos in Instagram or Edits.`);
             });
-          }}><Share2 className="size-4" /> {shareFile ? "Open share menu" : "Share to apps"}</button>
-          {driveLink && <a className={button} href={driveLink} target="_blank" rel="noreferrer">Open in Drive</a>}
+          }}><Share2 className="size-5" /> {shareFile ? "Open share menu" : "Share to Instagram / apps"}</button>
+          {driveConnected && <button className={`${wide} bg-sky-600 hover:bg-sky-500`} disabled={locked || Boolean(driveLink)} onClick={() => void run("Saving to Drive…", async () => {
+            const data = await api<{ id: string; webViewLink?: string }>("drive-save", { asset: exported.asset });
+            setDriveLink(data.webViewLink ?? `https://drive.google.com/open?id=${encodeURIComponent(data.id)}`);
+            setNote("Saved to My Drive.");
+          })}><Upload className="size-5" /> {driveLink ? "Saved to Drive" : "Save to Drive"}</button>}
+          {driveLink && <a className={`${wide} border border-sky-400/50 text-sky-200 hover:bg-sky-500/10`} href={driveLink} target="_blank" rel="noreferrer"><FolderOpen className="size-5" /> Open in Drive</a>}
         </>}
       </div>
     </section>
 
     {review && <PlateReview items={review.items} message={review.message} onDecide={review.resolve} />}
-    {suggestions.length > 0 && <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Music suggestions">
+    {suggestions.length > 0 && <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Music suggestions" data-guide="music">
       <div className="flex items-center gap-2"><Music2 className="size-4 text-violet-300" /><h2 className="font-medium">Music suggestions</h2></div>
-      <p className="text-sm text-zinc-400">Business accounts only get commercially cleared music, so search these styles in the Edits or Instagram audio library. The reel is cut to a 124 BPM beat; tracks near the BPM shown line up best.</p>
+      <p className="text-sm text-zinc-400">Business accounts only get commercially cleared music, so search these styles in the Edits or Instagram audio library. The example songs show the sound to look for; if one isn’t in your library, search the style instead. The reel is cut to a 124 BPM beat; tracks near the BPM shown line up best.</p>
       <ul className="grid gap-2 md:grid-cols-2">
         {suggestions.map((song) => <li key={song.style} className="space-y-1 rounded-lg border border-white/10 bg-black/15 p-3">
           <p className="break-words text-sm font-semibold">{song.style}</p>
           <p className="text-xs text-violet-300">Search “{song.search}” · ~{song.bpm} BPM</p>
+          {song.examples?.length ? <div className="text-sm">
+            <p className="text-xs text-zinc-500">Songs in this style</p>
+            <ul className="mt-0.5 space-y-0.5">{song.examples.map((track) => <li key={track} className="flex gap-1.5 text-zinc-200"><Music2 className="mt-1 size-3 shrink-0 text-violet-300" aria-hidden="true" />{track}</li>)}</ul>
+          </div> : null}
           <p className="text-sm text-zinc-300">{song.section}</p>
           <p className="text-sm text-zinc-300"><span className="mr-2 font-semibold tabular-nums text-white">{formatTime(song.time)}</span>{song.sync}</p>
         </li>)}

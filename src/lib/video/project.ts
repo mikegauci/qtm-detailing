@@ -84,7 +84,7 @@ export const projectSchema = z.object({
 export type Clip = z.infer<typeof clipSchema>;
 export type Project = z.infer<typeof projectSchema>;
 export type Role = (typeof roles)[number];
-export type Suggestion = { style: string; search: string; bpm: number; section: string; sync: string; time: number };
+export type Suggestion = { style: string; search: string; bpm: number; section: string; sync: string; time: number; examples?: string[] };
 export type Removed = { name: string; reason: string };
 export type CostSummary = { reel: number; month: number };
 

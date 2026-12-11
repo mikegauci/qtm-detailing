@@ -126,7 +126,7 @@ export function PlateReview({ items: initial, message, onDecide }: {
           </p>
           {message && <p className="mt-1 text-sm text-amber-200">{message}</p>}
         </div>
-        <button type="button" className="-m-2 grid size-11 shrink-0 place-items-center text-zinc-300 hover:text-white" aria-label="Cancel render" onClick={() => onDecide(null)}>
+        <button type="button" className="-m-2 grid size-11 shrink-0 place-items-center text-zinc-300 hover:text-white" aria-label="Cancel export" onClick={() => onDecide(null)}>
           <X className="size-5" />
         </button>
       </header>
@@ -144,11 +144,11 @@ export function PlateReview({ items: initial, message, onDecide }: {
       <footer className="flex flex-col gap-2 border-t border-white/10 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:flex-row-reverse">
         <button type="button" disabled={!selected} onClick={() => onDecide({ blur: true, items })}
           className="inline-flex min-h-11 items-center justify-center rounded-lg border border-violet-400/50 bg-violet-500/30 px-4 text-sm font-medium text-white hover:bg-violet-500/45 disabled:opacity-40">
-          Blur {selected} plate{selected === 1 ? "" : "s"} and render
+          Blur {selected} plate{selected === 1 ? "" : "s"} and export
         </button>
         <button type="button" onClick={() => onDecide({ blur: false, items })}
           className="inline-flex min-h-11 items-center justify-center rounded-lg border border-white/15 bg-white/5 px-4 text-sm font-medium text-white hover:bg-white/10">
-          Render without blurring
+          Export without blurring
         </button>
       </footer>
     </div>

@@ -11,7 +11,7 @@ const fps = 30;
 /** Ramp: first 40% of the output at 2x, the rest at 0.6x (matches SPEED_RATE.ramp = 1.16). */
 const RAMP_SPLIT = 0.4;
 
-type RenderClip = Pick<Clip, "kind" | "start" | "length" | "motion" | "brightness" | "transition" | "speed" | "punch" | "shake" | "blur"> & {
+type RenderClip = Pick<Clip, "kind" | "start" | "length" | "motion" | "brightness" | "transition" | "speed" | "punch" | "blur"> & {
   grade: boolean;
 };
 
@@ -105,10 +105,6 @@ async function normalizeClip(binary: string, clip: RenderClip, source: Buffer, f
   } else if (clip.kind === "image" && clip.motion) {
     filters.push(`zoompan=z='min(1.08,1+on*${0.08 / frames})':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=${frames}:s=${width}x${height}:fps=${fps}`);
   }
-  if (clip.shake) {
-    filters.push(`scale=${width + 40}:${height + 72}`,
-      `crop=${width}:${height}:x='20+if(lt(t,0.4),16*sin(t*70),0)':y='36+if(lt(t,0.4),16*sin(t*53),0)'`, "setsar=1");
-  }
   if (clip.grade) filters.push(`eq=contrast=1.06:saturation=1.12:brightness=${(0.01 + clip.brightness / 100).toFixed(3)}`, "unsharp=3:3:0.3");
   else if (clip.brightness) filters.push(`eq=brightness=${clip.brightness / 100}`);
   if (clip.transition === "fade") filters.push(`fade=t=in:d=${Math.min(0.25, clip.length / 2)}`);
@@ -164,7 +160,6 @@ export async function renderVideo(project: Project, load: (asset: string) => Pro
         clips.push(await normalizeClip(binary, {
           ...clip, transition, speed: clip.kind === "image" ? "normal" : speed,
           punch: clip.punch && effects.punchIn,
-          shake: clip.shake && effects.shake,
           brightness: enhance ? clip.brightness : 0,
           grade: enhance && effects.grade,
         }, source, folder, index));
@@ -180,7 +175,7 @@ export async function renderVideo(project: Project, load: (asset: string) => Pro
         .composite([{ input: logo, gravity: "centre" }]).png().toBuffer();
       clips.push(await normalizeClip(binary, {
         kind: "image", start: 0, length: LOGO_SECONDS, motion: false, brightness: 0,
-        transition: "cut", speed: "normal", punch: false, shake: false, grade: false, blur: [],
+        transition: "cut", speed: "normal", punch: false, grade: false, blur: [],
       }, outCard, folder, clips.length));
     } catch (error) {
       console.error("QTM end card failed", error);

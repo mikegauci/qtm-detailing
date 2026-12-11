@@ -22,7 +22,7 @@ const STEPS: Step[] = [
   },
   {
     target: "clip", title: "4. Fine-tune a shot",
-    body: "Change the shot type, trim, speed, transition, zoom punch-in or camera shake for the selected card. Undo is at the top of the timeline.",
+    body: "Change the shot type, trim, speed, transition, or zoom punch-in for the selected card. Undo is at the top of the timeline.",
     missing: "Tap a card on the timeline to see these settings.",
   },
   {
@@ -31,14 +31,19 @@ const STEPS: Step[] = [
   },
   {
     target: "command", title: "6. Ask for changes",
-    body: "Type plain requests like “make it faster” or “put the reveal last” and tap Apply edit.",
+    body: "Type plain requests like “make it faster” or “put the reveal last” and tap Apply edit. The AI re-exports the reel straight away so you can watch the change.",
   },
   {
     target: "export", title: "7. Export and share",
     body: "Export makes the silent MP4. You'll be asked to confirm number-plate blurring first. Then download it, share it to Instagram or save it to Drive.",
   },
   {
-    target: "music", title: "8. Add music in Instagram",
+    target: "versions", title: "8. Compare versions",
+    body: "Every export is saved as a version. Watch any of them, compare two side by side, or restore an older edit to the timeline.",
+    missing: "Versions appear here after your first export.",
+  },
+  {
+    target: "music", title: "9. Add music in Instagram",
     body: "After exporting you'll get music styles with example songs at the reel's tempo. Add the track in Instagram or Edits.",
     missing: "Music suggestions appear here after your first export.",
   },

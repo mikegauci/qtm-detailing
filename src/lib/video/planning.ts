@@ -17,7 +17,6 @@ const planSchema = z.object({
     length: z.number().nullable(),
     speed: z.enum(speeds).nullable(),
     punch: z.boolean().nullable(),
-    shake: z.boolean().nullable(),
     transition: z.enum(transitions).nullable(),
     animate: z.boolean().nullable(),
     brightness: z.number().nullable(),
@@ -94,7 +93,7 @@ export async function planProject(project: Project, selected: string | null, com
       "Story: before shots first, then process, then the after reveal, ending on the strongest after shot. The QTM logo end card follows when logo is true and lasts 2 seconds.",
       `Pacing: cut on a ${REEL_BPM} BPM house beat. Most clips 1 to 4 beats (0.5 to 2 seconds); give the final reveal more time. Total must stay under 60 seconds including the end card; usually 15 to 35 seconds, decide by how much good material there is.`,
       "You may drop clips that are blurry, too dark, shaky, near-duplicates or add nothing. Set keep false and give a short plain dropReason a customer could understand. Never drop more than half of the clips.",
-      `Only use these enabled effects: ${enabled.join(", ") || "none"}. speed: fast and ramp need speedRamp, slow needs slowMo (use it on beading, foam and reveals). punch needs punchIn (use on impact moments, not every clip). shake needs shake (sparingly, on hard cuts). transition flash or whip need those effects; vary transitions and use cut often. animate needs animate and is only for after photos when enhanceAfter is true; pick at most ${MAX_ANIMATIONS} of the best after photos.`,
+      `Only use these enabled effects: ${enabled.join(", ") || "none"}. speed: fast and ramp need speedRamp, slow needs slowMo (use it on beading, foam and reveals). punch needs punchIn (use on impact moments, not every clip). transition flash or whip need those effects; vary transitions and use cut often. animate needs animate and is only for after photos when enhanceAfter is true; pick at most ${MAX_ANIMATIONS} of the best after photos.`,
       "Never change brightness of before or process shots. Brightness may only be set for after shots when enhanceAfter is true.",
       "start is the source time in seconds where the used part of a video begins; null for photos. length is the output length in seconds.",
       "For a typed command, apply only what was asked and keep everything else unchanged with null values. If a selected clip is referenced, apply per-clip edits only to it. Use targetSeconds for a requested overall length.",
@@ -153,7 +152,6 @@ export async function planProject(project: Project, selected: string | null, com
     const start = clip.kind === "image" ? 0 : limit(patch.start ?? clip.start, 0, Math.max(0, clip.sourceLength - MIN_CLIP_SECONDS * SPEED_RATE[speed]));
     const next: Clip = {
       ...clip, role, speed, transition, punch, start,
-      shake: effects.shake && (patch.shake ?? clip.shake),
       motion: clip.kind === "image" && !punch,
       volume: limit(patch.volume ?? clip.volume, 0, 150),
       brightness: enhance ? limit(patch.brightness ?? clip.brightness, -20, 20) : 0,

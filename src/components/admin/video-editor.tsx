@@ -11,13 +11,14 @@ import {
 import {
   ANIMATION_COST_USD, EFFECTS, EFFECT_LABELS, ENHANCING_EFFECTS, MAX_BLUR_BOXES, MAX_CLIPS, MAX_FILE_BYTES, MIN_CLIP_SECONDS,
   REEL_BUDGET_USD, canEnhance, clipDefaults, clipDurationLimit, emptyProject, exceedsReelLimit, formatTime, formatUsd,
-  plateSignature, projectSchema, setClipDuration, setClipSpeed, setClipStart, sourceSeconds, totalSeconds,
+  markPlatesReviewed, plateWindow, platesReviewed, projectSchema, setClipDuration, setClipSpeed, sourceSeconds, totalSeconds,
   type BlurBox, type Clip, type CostSummary, type Project, type Removed, type Role, type Suggestion,
 } from "@/lib/video/project";
 import { DriveThumbnail } from "@/components/admin/drive-thumbnail";
 import { useSortableRow } from "@/components/admin/sortable-row";
 import { EffectCard, EffectStyles } from "@/components/admin/effect-preview";
 import { EditorGuide } from "@/components/admin/editor-guide";
+import { VersionsPanel } from "@/components/admin/versions-panel";
 import { PlateReview, groupPlates, type PlateDecision, type PlateReviewItem } from "@/components/admin/plate-review";
 
 const button = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-white/15 bg-white/5 px-3 text-sm font-medium text-white transition hover:bg-white/10 active:scale-[.98] disabled:pointer-events-none disabled:opacity-40";
@@ -29,6 +30,10 @@ type DriveFile = { id: string; name: string; mimeType: string; size?: string };
 type DrivePage = { files: DriveFile[]; nextPageToken?: string };
 type Plan = { project: Project; note: string; removed: Removed[]; animate: string[]; costs: CostSummary | null };
 type ReelExport = Asset & { suggestions: Suggestion[] };
+/** One exported version of the reel, kept so revisions can be compared and restored. */
+type Version = { id: string; n: number; at: number; label: string; asset: string; url: string; signedAt: number; seconds: number; project: Project };
+const MAX_VERSIONS = 12;
+const URL_LIFETIME_MS = 50 * 60_000;
 type Ticket = { id: string; signature: string; costs: CostSummary };
 type Animation = { id: string; signature: string; clip: Clip };
 type Report = { seconds: number; note: string; removed: Removed[]; skipped: string[]; cost: number | null; plates: number };
@@ -164,10 +169,12 @@ async function plateFrames(clip: Clip, url: string | undefined): Promise<PlateFr
       const shot = snapshotSized(source, 1024, 0.72);
       return shot ? [{ t: null, ...shot }] : [];
     }
-    const used = Math.max(0.1, sourceSeconds(clip) - 0.05);
-    const count = Math.min(8, Math.max(2, Math.ceil(used / 0.5) + 1));
+    // Check a little more footage than the shot uses, so later AI edits rarely need another check.
+    const range = plateWindow(clip);
+    const span = Math.max(0.1, range.to - range.from - 0.05);
+    const count = Math.min(12, Math.max(2, Math.ceil(span / 0.5) + 1));
     for (let index = 0; index < count; index++) {
-      const t = Math.round((clip.start + used * index / (count - 1)) * 100) / 100;
+      const t = Math.round((range.from + span * index / (count - 1)) * 100) / 100;
       try {
         await seek(source, t);
         const shot = snapshotSized(source, 768, 0.7);
@@ -369,6 +376,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [historySize, setHistorySize] = useState(0);
   const [creatingReel, setCreatingReel] = useState(false);
   const [review, setReview] = useState<Review | null>(null);
+  const [versions, setVersions] = useState<Version[]>([]);
+  const [compare, setCompare] = useState<[string, string] | null>(null);
   const [progress, setProgress] = useState<{ fraction: number; remaining: number | null } | null>(null);
   // Shown until the owner turns it off; the choice is remembered on this device.
   const guide = useSyncExternalStore(subscribeGuide, () => localStorage.getItem(GUIDE_KEY) !== "off", () => false);
@@ -393,6 +402,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const previewVolume = Math.min(1, (sharedPreviewVolume ?? selected?.volume ?? 100) / 100);
   const suggestions = exported?.suggestions ?? [];
   const videoCount = project.clips.filter((clip) => clip.kind === "video").length;
+  const photoCount = project.clips.length - videoCount;
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
@@ -428,6 +438,14 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
           setPreviousSongs(data.previousSongs.filter((title: unknown) => typeof title === "string" && title.length <= 120).slice(0, 4));
         }
         if (typeof data.reelId === "string" && /^[\da-f-]{36}$/i.test(data.reelId)) setReelId(data.reelId);
+        if (Array.isArray(data.versions)) {
+          // Signed links expire, so saved versions get fresh ones when they're played.
+          setVersions(data.versions.flatMap((item: Version) => {
+            const saved = projectSchema.safeParse(item?.project);
+            return saved.success && typeof item.asset === "string" && typeof item.label === "string"
+              ? [{ ...item, project: saved.data, signedAt: 0 }] : [];
+          }).slice(0, MAX_VERSIONS));
+        }
         if (typeof data.animation?.id === "string" && typeof data.animation.signature === "string" && data.animation.clip) {
           setAnimation(data.animation);
         }
@@ -457,11 +475,11 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   useEffect(() => {
     if (!loaded) return;
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ project, previousSongs, animation, sharedPreviewVolume, reelId }));
+      localStorage.setItem(storageKey, JSON.stringify({ project, previousSongs, animation, sharedPreviewVolume, reelId, versions }));
     } catch {
       // Editing remains available when this browser disables local storage.
     }
-  }, [loaded, storageKey, project, previousSongs, animation, sharedPreviewVolume, reelId]);
+  }, [loaded, storageKey, project, previousSongs, animation, sharedPreviewVolume, reelId, versions]);
 
   useEffect(() => {
     if (!loaded) return;
@@ -736,9 +754,10 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   }
 
   async function applyAiEdit(text?: string, reel = reelId) {
-    if (!text) setBusy("Looking through your media…");
-    const frames = text ? [] : await sampleProject(project, urls);
-    if (!text) setBusy("Planning your reel…");
+    // Frames are sent for typed edits too, so requests like “use the foam part of clip 2” can be seen.
+    setBusy("Looking through your media…");
+    const frames = await sampleProject(project, urls);
+    setBusy(text ? "Applying your edit…" : "Planning your reel…");
     const result = await api<Plan>("draft", { project, selected: selected?.id ?? null, command: text, frames, reel });
     change(() => result.project, true);
     if (result.costs) setCosts(result.costs);
@@ -762,7 +781,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       const media = await waitForAnimation(ticket);
       const clip = generatedClip(photo, media.asset, await readDuration(media.url));
       setUrls((all) => ({ ...all, [media.asset]: media.url }));
-      return [id, setClipDuration({ ...clip, transition: photo.transition, punch: photo.punch, shake: photo.shake }, photo.length)] as const;
+      return [id, setClipDuration({ ...clip, transition: photo.transition, punch: photo.punch }, photo.length)] as const;
     }));
     const replacements = new Map(results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []));
     for (const [index, result] of results.entries()) {
@@ -811,19 +830,19 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     const blurById = new Map(decision.items.map((item) => [item.clipId,
       decision.blur ? [...item.tracks.filter((track) => track.on).flatMap((track) => track.boxes), ...item.manual] : []]));
     const clips = timeline.clips.map((clip) => ({ ...clip, blur: (blurById.get(clip.id) ?? clip.blur).slice(0, MAX_BLUR_BOXES) }));
-    const checked = { ...timeline, clips, plateCheck: plateSignature({ ...timeline, clips }) };
+    const checked = { ...timeline, clips, plateCheck: markPlatesReviewed({ ...timeline, clips }) };
     change(() => checked, true);
     return checked;
   }
 
-  async function renderChecked(timeline: Project, reel: string) {
-    const checked = timeline.plateCheck === plateSignature(timeline) ? timeline : await checkPlates(timeline, reel);
+  async function renderChecked(timeline: Project, reel: string, label: string) {
+    const checked = platesReviewed(timeline) ? timeline : await checkPlates(timeline, reel);
     if (!checked) {
       setNote("Export cancelled. Your edit is still on the timeline.");
       return null;
     }
-    setBusy("Rendering your reel… Keep this tab open.");
-    await render(checked);
+    setBusy("Exporting your reel… Keep this tab open.");
+    await render(checked, label);
     return checked;
   }
 
@@ -836,7 +855,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     const { timeline, skipped } = await animatePhotos(plan.project, plan.animate, reel, spent);
     let rendered: Project | null;
     try {
-      rendered = await renderChecked({ ...timeline, plateCheck: null }, reel);
+      rendered = await renderChecked({ ...timeline, plateCheck: null }, reel, "AI reel");
     } catch (reason) {
       const detail = reason instanceof Error ? reason.message : "The render failed.";
       throw new Error(`The AI edit is saved on your timeline. ${detail} Tap Export to retry.`);
@@ -856,8 +875,13 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     });
   }
 
-  async function render(timeline: Project) {
+  async function render(timeline: Project, label: string) {
     const result = await api<ReelExport>("render", { project: timeline, previous: previousSongs });
+    const now = timestamp();
+    setVersions((all) => [{
+      id: crypto.randomUUID(), n: (all[0]?.n ?? 0) + 1, at: now, label, asset: result.asset, url: result.url, signedAt: now,
+      seconds: totalSeconds(timeline), project: timeline,
+    }, ...all].slice(0, MAX_VERSIONS));
     setExported(result);
     setLastRendered({ ...result, seconds: totalSeconds(timeline) });
     setDockDismissed(false);
@@ -866,6 +890,43 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setShareFile(null);
     setDriveLink("");
     setNote("Silent MP4 ready. Add your chosen track in Instagram or Edits.");
+  }
+
+  /** Signed links last an hour; get a new one for an older version before playing it. */
+  async function freshVersion(version: Version) {
+    if (timestamp() - version.signedAt < URL_LIFETIME_MS) return version;
+    const { url } = await api<{ url: string }>("sign", { asset: version.asset });
+    const updated = { ...version, url, signedAt: timestamp() };
+    setVersions((all) => all.map((item) => item.id === version.id ? updated : item));
+    return updated;
+  }
+
+  async function playVersion(id: string) {
+    const version = versions.find((item) => item.id === id);
+    if (!version) return;
+    const ready = await freshVersion(version);
+    setLastRendered({ asset: ready.asset, url: ready.url, seconds: ready.seconds });
+    setPreviewExport(true);
+    setDockDismissed(false);
+    previewFrame.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  async function compareVersion(id: string) {
+    const [latest, previous] = versions;
+    const other = id === latest.id ? previous : versions.find((item) => item.id === id);
+    if (!other) return;
+    const [left, right] = await Promise.all([freshVersion(other), freshVersion(latest)]);
+    setCompare([left.id, right.id]);
+  }
+
+  async function restoreVersion(id: string) {
+    const version = versions.find((item) => item.id === id);
+    if (!version) return;
+    const ready = await freshVersion(version);
+    change(() => version.project, true);
+    setExported({ asset: ready.asset, url: ready.url, suggestions: exported?.suggestions ?? suggestions });
+    setLastRendered({ asset: ready.asset, url: ready.url, seconds: ready.seconds });
+    setNote(`Restored v${version.n} to the timeline. Undo brings back what you had before.`);
   }
 
   async function prepareShare() {
@@ -885,7 +946,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const firstVideo = project.clips.find((clip) => clip.kind === "video" && urls[clip.asset]);
   const previewShots = { first: photoUrls[0], second: photoUrls[1], video: firstVideo && urls[firstVideo.asset] };
   const canDock = Boolean(lastRendered && previewScrolledPast);
-  const docked = canDock && !dockDismissed;
+  // The floating preview would cover the side-by-side comparison.
+  const docked = canDock && !dockDismissed && !compare;
   const showingExport = Boolean(lastRendered && previewExport && !docked);
   const download = exported ? new URL(exported.url) : null;
   download?.searchParams.set("download", "QTM-reel.mp4");
@@ -1116,19 +1178,18 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                     {(project.effects.speedRamp || selected.speed === "ramp") && <option value="ramp">Speed ramp (fast → slow)</option>}
                   </select>
                 </label>}
-              {selected.kind === "video" && <Range label="Trim start" suffix="s" min={0} max={selected.sourceLength - MIN_CLIP_SECONDS} value={selected.start}
-                disabled={locked} onChange={(start) => updateClips((clip) => setClipStart(clip, start))}
-                bulk={videoCount > 1 ? {
-                  label: "Apply to all videos", description: "Apply trim start to all videos",
-                  apply: () => updateClips((clip) => setClipStart(clip, selected.start), true),
-                } : undefined} />}
-              <Range label={selected.kind === "image" ? "Photo duration" : "Trim duration"} suffix="s" min={MIN_CLIP_SECONDS}
+              {selected.kind === "video" && <p className="rounded-lg border border-white/10 bg-white/5 p-3 text-sm text-zinc-300 sm:col-span-2">
+                {sourceSeconds(selected) >= selected.sourceLength - 0.1 ? `Using the whole ${formatTime(selected.sourceLength)} clip.`
+                  : `Using ${formatTime(sourceSeconds(selected))} of this ${formatTime(selected.sourceLength)} clip.`} Create AI reel picks the best part of each video for you,
+                or type something like “use the foam part of clip {selectedIndex + 1}” below.
+              </p>}
+              {selected.kind === "image" && <Range label="Photo duration" suffix="s" min={MIN_CLIP_SECONDS}
                 max={clipDurationLimit(selected)} value={selected.length} disabled={locked}
                 onChange={(length) => updateClips((clip) => setClipDuration(clip, length))}
-                bulk={project.clips.length > 1 ? {
-                  label: "Apply to all media", description: "Apply duration to all clips and photos",
-                  apply: () => updateClips((clip) => setClipDuration(clip, selected.length), true),
-                } : undefined} />
+                bulk={photoCount > 1 ? {
+                  label: "Apply to all photos", description: "Apply duration to all photos",
+                  apply: () => updateClips((clip) => clip.kind === "image" ? setClipDuration(clip, selected.length) : clip, true),
+                } : undefined} />}
               {(selected.kind === "video" || sharedPreviewVolume !== null) && <Range
                 label={sharedPreviewVolume === null ? "Preview audio" : "Shared preview audio"} suffix="%" min={0}
                 max={sharedPreviewVolume === null ? 150 : 100} value={sharedPreviewVolume ?? selected.volume} disabled={locked}
@@ -1163,9 +1224,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                 </label>}
                 {(project.effects.punchIn || selected.punch) && <label className="flex min-h-11 items-center gap-2 text-sm">
                   <input type="checkbox" className="size-4 accent-violet-400" disabled={locked} checked={selected.punch} onChange={(event) => editClip({ punch: event.target.checked })} /> Zoom punch-in
-                </label>}
-                {(project.effects.shake || selected.shake) && <label className="flex min-h-11 items-center gap-2 text-sm">
-                  <input type="checkbox" className="size-4 accent-violet-400" disabled={locked} checked={selected.shake} onChange={(event) => editClip({ shake: event.target.checked })} /> Camera shake
                 </label>}
               </div>
             </div>
@@ -1212,9 +1270,12 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
           </div>
           <form className="flex flex-wrap gap-2" data-guide="command" onSubmit={(event) => {
             event.preventDefault();
-            if (command.trim()) void run("Applying edit…", async () => {
-              const result = await applyAiEdit(command.trim());
-              setNote(result.note || "Edit applied.");
+            const text = command.trim();
+            if (text) void run("Applying edit…", async () => {
+              const result = await applyAiEdit(text);
+              // Export straight away so the revised reel can be watched and compared with the last version.
+              const exportedVersion = await renderChecked(result.project, reelId, `AI edit: “${text}”`);
+              if (exportedVersion) setNote(`${result.note || "Edit applied."} The revised reel is ready; compare it with earlier versions under Versions.`);
             });
           }}>
             <input className={input + " min-w-0 flex-1 basis-44"} aria-label="Edit command" maxLength={400} value={command} disabled={locked || !project.clips.length}
@@ -1232,7 +1293,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       {overRenderLimit && <p className="text-sm text-amber-200">Trim the timeline to 60 seconds or less.</p>}
       <div className="grid gap-2">
         <button className={`${wide} bg-violet-600 hover:bg-violet-500`} disabled={locked || !project.clips.length || overRenderLimit}
-          onClick={() => void run("Exporting your reel… Keep this tab open.", async () => { await renderChecked(project, reelId); })}><Clapperboard className="size-5" /> {exported ? "Export again" : "Export"}</button>
+          onClick={() => void run("Exporting your reel… Keep this tab open.", async () => { await renderChecked(project, reelId, "Your edits"); })}><Clapperboard className="size-5" /> {exported ? "Export again" : "Export"}</button>
         {exported && <>
           {!showingExport && !docked && <button className={`${wide} bg-zinc-700 hover:bg-zinc-600`} onClick={() => {
             setPreviewExport(true);
@@ -1254,6 +1315,13 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         </>}
       </div>
     </section>
+
+    {versions.length > 0 && <VersionsPanel disabled={locked} current={lastRendered?.asset ? versions.find((item) => item.asset === lastRendered.asset)?.id ?? null : null}
+      versions={versions.map((item) => ({ id: item.id, n: item.n, at: item.at, label: item.label, url: item.url, seconds: item.seconds, clips: item.project.clips.length }))}
+      compare={compare} onCloseCompare={() => setCompare(null)}
+      onPlay={(id) => void run("Opening version…", () => playVersion(id))}
+      onCompare={(id) => void run("Opening versions…", () => compareVersion(id))}
+      onRestore={(id) => void run("Restoring version…", () => restoreVersion(id))} />}
 
     {review && <PlateReview items={review.items} message={review.message} onDecide={review.resolve} />}
     {suggestions.length > 0 && <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Music suggestions" data-guide="music">

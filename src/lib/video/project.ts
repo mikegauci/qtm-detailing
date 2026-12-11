@@ -14,7 +14,7 @@ export const REEL_BUDGET_USD = 3;
 /** fal.ai Kling 2.5 Turbo Pro, 5 second image-to-video. */
 export const ANIMATION_COST_USD = 0.35;
 
-export const EFFECTS = ["punchIn", "speedRamp", "slowMo", "flash", "whip", "shake", "grade", "animate"] as const;
+export const EFFECTS = ["punchIn", "speedRamp", "slowMo", "flash", "whip", "grade", "animate"] as const;
 export type Effect = (typeof EFFECTS)[number];
 export const EFFECT_LABELS: Record<Effect, string> = {
   punchIn: "Zoom punch-ins",
@@ -22,7 +22,6 @@ export const EFFECT_LABELS: Record<Effect, string> = {
   slowMo: "Slow-mo",
   flash: "Flash transitions",
   whip: "Whip transitions",
-  shake: "Camera shake",
   grade: "Colour grade",
   animate: "AI photo motion",
 };
@@ -68,7 +67,6 @@ export const clipSchema = z.object({
   role: z.enum(roles).nullable().default(null),
   speed: z.enum(speeds).default("normal"),
   punch: z.boolean().default(false),
-  shake: z.boolean().default(false),
   blur: z.array(blurBoxSchema).max(MAX_BLUR_BOXES).default([]),
 }).refine((clip) => clip.kind === "image" || clip.start + sourceSeconds(clip) <= clip.sourceLength + 0.01);
 
@@ -91,8 +89,53 @@ export type CostSummary = { reel: number; month: number };
 export const emptyProject: Project = { clips: [], logo: true, enhanceAfter: false, effects: allEffects, plateCheck: null };
 
 /** Changes when shots are added, removed, retimed or re-sped, which is when plates need checking again. */
-export function plateSignature(project: Project) {
-  return project.clips.map((clip) => `${clip.asset}:${clip.start.toFixed(2)}:${clip.length.toFixed(2)}:${clip.speed}`).join("|");
+type ReviewedRange = { a: string; f: number; t: number };
+
+/** The part of each source file the timeline uses: photos are a single point, videos a time range. */
+function usedRanges(project: Project): ReviewedRange[] {
+  return project.clips.map((clip) => clip.kind === "image"
+    ? { a: clip.asset, f: 0, t: 0 }
+    : { a: clip.asset, f: clip.start, t: clip.start + sourceSeconds(clip) });
+}
+
+/**
+ * The footage checked for plates around a video's used part: a little before it and up to double after it, so AI edits
+ * that speed a shot up or nudge it later stay inside footage the owner has already reviewed.
+ */
+export function plateWindow(clip: Pick<Clip, "kind" | "start" | "length" | "speed" | "sourceLength">) {
+  if (clip.kind === "image") return { from: 0, to: 0 };
+  const used = sourceSeconds(clip);
+  return { from: Math.max(0, clip.start - 0.5), to: Math.min(clip.sourceLength, clip.start + used * 2 + 0.5) };
+}
+
+function reviewedRanges(project: Project): ReviewedRange[] {
+  try {
+    const parsed: unknown = JSON.parse(project.plateCheck ?? "[]");
+    return Array.isArray(parsed) ? parsed.filter((item): item is ReviewedRange =>
+      typeof item?.a === "string" && typeof item.f === "number" && typeof item.t === "number") : [];
+  } catch {
+    return []; // Drafts from before ranges were stored need one more check.
+  }
+}
+
+/**
+ * Whether every shot on the timeline uses only footage the owner has already checked for number plates. AI edits that
+ * just shorten, speed up or reorder shots stay inside checked footage, so they don't need another review.
+ */
+export function platesReviewed(project: Project) {
+  const reviewed = reviewedRanges(project);
+  return usedRanges(project).every((used) => reviewed.some((range) =>
+    range.a === used.a && range.f <= used.f + 0.05 && range.t >= used.t - 0.05));
+}
+
+/** Record the footage just checked, keeping what was checked before. */
+export function markPlatesReviewed(project: Project) {
+  const checked = project.clips.map((clip) => ({ a: clip.asset, f: plateWindow(clip).from, t: plateWindow(clip).to }));
+  const ranges = [...reviewedRanges(project), ...checked]
+    .map((range) => ({ a: range.a, f: Math.round(range.f * 100) / 100, t: Math.round(range.t * 100) / 100 }));
+  const unique = ranges.filter((range, index) => ranges.findIndex((other) =>
+    other.a === range.a && other.f <= range.f && other.t >= range.t) === index);
+  return JSON.stringify(unique.slice(-150));
 }
 
 /** Whether a clip may be graded, brightened or AI-animated. Before shots always stay original. */
@@ -120,7 +163,7 @@ export function clipDefaults(asset: string, name: string, kind: Clip["kind"], so
     id: crypto.randomUUID(), asset, kind, name: name.slice(0, 200), start: 0,
     length: Math.min(sourceLength, kind === "image" ? 2 : 8),
     sourceLength, brightness: 0, volume: 100, transition: "cut", motion: false, generated: false,
-    role: null, speed: "normal", punch: false, shake: false, blur: [],
+    role: null, speed: "normal", punch: false, blur: [],
   };
 }
 

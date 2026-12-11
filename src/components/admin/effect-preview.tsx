@@ -14,7 +14,6 @@ const DESCRIPTIONS: Record<Effect, string> = {
   slowMo: "Half-speed playback",
   flash: "White flash between shots",
   whip: "Blurred swipe between shots",
-  shake: "Short camera jolt on the cut",
   grade: "Richer colour and contrast",
   animate: "AI turns a photo into motion",
 };
@@ -36,8 +35,6 @@ const CSS = `
 .fx-whip .fx-b{animation:fx-whip-in 2.4s infinite}
 @keyframes fx-whip-out{0%,40%{transform:translateX(0);filter:blur(0)}50%,100%{transform:translateX(-110%);filter:blur(6px)}}
 @keyframes fx-whip-in{0%,40%{transform:translateX(110%);filter:blur(6px)}50%{transform:translateX(0);filter:blur(3px)}60%,95%{filter:blur(0);transform:translateX(0)}100%{transform:translateX(0);filter:blur(0)}}
-.fx-shake .fx-a{animation:fx-shake 2s infinite}
-@keyframes fx-shake{0%{transform:scale(1.06) translate(0,0)}4%{transform:scale(1.06) translate(-4%,2%)}8%{transform:scale(1.06) translate(3%,-3%)}12%{transform:scale(1.06) translate(-2%,2%)}16%{transform:scale(1.06) translate(1%,-1%)}20%,100%{transform:scale(1.06) translate(0,0)}}
 .fx-grade .fx-b{filter:contrast(1.12) saturate(1.35) brightness(1.03);clip-path:inset(0 0 0 50%);animation:fx-wipe 3s ease-in-out infinite alternate}
 .fx-grade .fx-line{left:50%;width:2px;background:#fff;animation:fx-line 3s ease-in-out infinite alternate}
 @keyframes fx-wipe{from{clip-path:inset(0 0 0 85%)}to{clip-path:inset(0 0 0 15%)}}

@@ -6,20 +6,19 @@ import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, us
 import { SortableContext, arrayMove, horizontalListSortingStrategy, sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import {
   ArrowLeft, ArrowRight, CircleCheck, Clapperboard, Download, FolderOpen, GripHorizontal, ImageIcon, ImagePlus,
-  LoaderCircle, Music2, Play, Share2, Sparkles, Trash2, Undo2, Upload, Video, X,
+  LoaderCircle, Play, Share2, Shuffle, Sparkles, Trash2, Undo2, Upload, Video, X,
 } from "lucide-react";
 import {
-  ANIMATION_COST_USD, EFFECTS, EFFECT_LABELS, ENHANCING_EFFECTS, MAX_BLUR_BOXES, MAX_CLIPS, MAX_FILE_BYTES, MIN_CLIP_SECONDS,
-  REEL_BUDGET_USD, canEnhance, clipDefaults, clipDurationLimit, emptyProject, exceedsReelLimit, formatTime, formatUsd,
-  markPlatesReviewed, plateWindow, platesReviewed, projectSchema, setClipDuration, setClipSpeed, sourceSeconds, totalSeconds,
-  type BlurBox, type Clip, type CostSummary, type Project, type Removed, type Role, type Suggestion,
+  ANIMATION_COST_USD, neonCost, neonProblem, MAX_CLIPS, MAX_FILE_BYTES, MIN_CLIP_SECONDS,
+  REEL_BUDGET_USD, allEffects, canEnhance, clipDefaults, emptyProject, exceedsReelLimit, formatTime, formatUsd,
+  projectSchema, setClipDuration, sourceSeconds, totalSeconds,
+  type Clip, type CostSummary, type Project, type Removed, type Role, type Suggestion,
 } from "@/lib/video/project";
 import { DriveThumbnail } from "@/components/admin/drive-thumbnail";
 import { useSortableRow } from "@/components/admin/sortable-row";
-import { EffectCard, EffectStyles } from "@/components/admin/effect-preview";
 import { EditorGuide } from "@/components/admin/editor-guide";
 import { VersionsPanel } from "@/components/admin/versions-panel";
-import { PlateReview, groupPlates, type PlateDecision, type PlateReviewItem } from "@/components/admin/plate-review";
+import { captionFont, makeOverlays } from "@/lib/video/overlays";
 
 const button = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-white/15 bg-white/5 px-3 text-sm font-medium text-white transition hover:bg-white/10 active:scale-[.98] disabled:pointer-events-none disabled:opacity-40";
 const input = "min-h-11 w-full rounded-lg border border-white/15 bg-black/25 px-3 text-base text-white placeholder:text-zinc-500";
@@ -28,7 +27,7 @@ const panel = "min-w-0 rounded-xl border border-white/10 bg-[#15151b]";
 type Asset = { asset: string; url: string };
 type DriveFile = { id: string; name: string; mimeType: string; size?: string };
 type DrivePage = { files: DriveFile[]; nextPageToken?: string };
-type Plan = { project: Project; note: string; removed: Removed[]; animate: string[]; costs: CostSummary | null };
+type Plan = { project: Project; note: string; removed: Removed[]; animate: string[]; neon: string[]; costs: CostSummary | null };
 type ReelExport = Asset & { suggestions: Suggestion[] };
 /** One exported version of the reel, kept so revisions can be compared and restored. */
 type Version = { id: string; n: number; at: number; label: string; asset: string; url: string; signedAt: number; seconds: number; project: Project };
@@ -36,11 +35,45 @@ const MAX_VERSIONS = 12;
 const URL_LIFETIME_MS = 50 * 60_000;
 type Ticket = { id: string; signature: string; costs: CostSummary };
 type Animation = { id: string; signature: string; clip: Clip };
-type Report = { seconds: number; note: string; removed: Removed[]; skipped: string[]; cost: number | null; plates: number };
-type PlateFrame = { t: number | null; jpeg: string; width: number; height: number };
-type PlateResponse = { boxes: BlurBox[]; costs: CostSummary };
-type Review = { items: PlateReviewItem[]; message: string; resolve: (decision: PlateDecision) => void };
+type Report = { seconds: number; note: string; removed: Removed[]; skipped: string[]; cost: number | null };
 type Frame = { id: string; at: number | null; jpeg: string };
+
+/**
+ * Example prompts to start from, mixed across four styles: before → after, calm and satisfying, fast and energetic,
+ * and premium/cinematic. Three show at a time; Shuffle swaps in others. Ordered so neighbours differ in style.
+ */
+const EXAMPLES = [
+  "Classic transformation: dirty before shots first, a few quick process clips, then a big slow-mo reveal of the finished car. Caption the reveal.",
+  "Calm and satisfying: slow-mo foam and water beading, smooth fades between shots, no captions. Let every shot breathe.",
+  "Fast and energetic: quick cuts on the beat, speed ramps and zoom punch-ins, short punchy captions, under 15 seconds.",
+  "Premium and cinematic: moody colour grade on the after shots, slow reveals, glitch logo intro, end on the best shine shot.",
+  "Before vs after back to back: each dirty shot followed straight away by the clean version, flash cut between them, captions BEFORE and AFTER.",
+  "Relaxing deep clean: smooth pacing, slow-mo on the pressure washer and the rinse, a soft ending on the finished paint. No text.",
+  "Hype reel: open with the logo, whip and glitch transitions, speed ramps into every reveal, bold captions, book-now ending.",
+  "Showroom finish: start on the cleanest after shot, slow push-ins over the paint and wheels, rich colour, a single caption at the end.",
+  "Rescue story: open on the dirtiest shot with the caption THIS WAS BAD, show the work, end with the reveal and the caption WORTH IT.",
+  "Quiet details: close-ups of wheels, badges and seats, slow and smooth, no captions, ending on the logo.",
+  "15-second teaser: only the best moments, fast cuts, one speed ramp into the final reveal, no captions.",
+  "Night vibe: dark moody grade, glitch logo intro, glowing captions, AI neon streaks on the best after shot, book-now ending.",
+  "Interior makeover: dirty seats and carpets first, the cleaning, then the fresh interior in slow-mo. Captions INSIDE & OUT.",
+  "Oddly satisfying: the most satisfying cleaning moments only, foam, suds and drips, slow-mo and smooth fades.",
+  "Countdown style: three quick before shots, three quick process shots, then one long after shot, punch-ins on every cut.",
+  "Luxury feel: slow and elegant, after shots only, a glossy grade, bring the photos to life with AI motion, logo at the end.",
+];
+
+/** Example follow-up changes, shown once a reel exists. */
+const CHANGE_EXAMPLES = [
+  "Make it shorter and punchier, under 15 seconds.",
+  "Slow it down and use smooth fades instead of hard cuts.",
+  "Remove the captions.",
+  "Put the best after shot first as a hook, then tell the story.",
+  "Add a caption on the final reveal that says SHINE RESTORED.",
+  "Use more slow-mo on the shine shots.",
+  "Add AI neon streaks to the last after shot.",
+  "Give the after shots a moodier, cinematic grade.",
+  "Cut the process shots and focus on before and after.",
+];
+
 
 const ROLE_LABELS: Record<Role, string> = { before: "Before", process: "Process", after: "After" };
 const ROLE_STYLES: Record<Role, string> = {
@@ -153,45 +186,6 @@ function snapshotSized(source: HTMLImageElement | HTMLVideoElement, maxSide: num
   return { jpeg, width: canvas.width, height: canvas.height };
 }
 
-/** Larger frames across the part of each shot that is used, for number-plate detection. */
-async function plateFrames(clip: Clip, url: string | undefined): Promise<PlateFrame[]> {
-  if (!url) return [];
-  const source = clip.kind === "image" ? new Image() : document.createElement("video");
-  source.crossOrigin = "anonymous";
-  const frames: PlateFrame[] = [];
-  try {
-    if (source instanceof HTMLVideoElement) {
-      source.preload = "auto";
-      source.muted = true;
-    }
-    await loadMedia(source, url);
-    if (source instanceof HTMLImageElement) {
-      const shot = snapshotSized(source, 1024, 0.72);
-      return shot ? [{ t: null, ...shot }] : [];
-    }
-    // Check a little more footage than the shot uses, so later AI edits rarely need another check.
-    const range = plateWindow(clip);
-    const span = Math.max(0.1, range.to - range.from - 0.05);
-    const count = Math.min(12, Math.max(2, Math.ceil(span / 0.5) + 1));
-    for (let index = 0; index < count; index++) {
-      const t = Math.round((range.from + span * index / (count - 1)) * 100) / 100;
-      try {
-        await seek(source, t);
-        const shot = snapshotSized(source, 768, 0.7);
-        if (shot) frames.push({ t, ...shot });
-      } catch {
-        // Skip a frame this browser can't seek to.
-      }
-    }
-    return frames;
-  } catch {
-    return frames;
-  } finally {
-    source.removeAttribute("src");
-    if (source instanceof HTMLVideoElement) source.load();
-  }
-}
-
 /** One frame per photo and four frames spread across each whole video, so the AI can pick the best moment. */
 async function sampleFrames(clip: Clip, url: string | undefined, budget: number): Promise<Frame[]> {
   if (!url || budget <= 0) return [];
@@ -236,14 +230,14 @@ async function sampleProject(project: Project, urls: Record<string, string>) {
   return frames;
 }
 
-async function waitForAnimation(ticket: { id: string; signature: string }) {
-  const deadline = Date.now() + 6 * 60_000;
+async function waitForAnimation(ticket: { id: string; signature: string }, minutes = 6) {
+  const deadline = Date.now() + minutes * 60_000;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 4500));
     const result = await api<Asset | { pending: true }>("animation-status", ticket);
     if (!("pending" in result)) return result;
   }
-  throw new Error("fal.ai hadn't finished the photo animation after 6 minutes. Fix: try again later, or use Gentle photo zoom.");
+  throw new Error(`fal.ai hadn't finished the AI clip after ${minutes} minutes. Fix: try again later.`);
 }
 
 /** Only called from event handlers; kept outside the component so render stays pure. */
@@ -274,6 +268,14 @@ function generatedClip(photo: Clip, asset: string, sourceLength: number): Clip {
   };
 }
 
+/** A shot remade by fal.ai with neon streaks. */
+function neonClip(original: Clip, asset: string, sourceLength: number): Clip {
+  return setClipDuration({
+    ...clipDefaults(asset, `${original.name} (AI neon)`.slice(0, 200), "video", sourceLength),
+    generated: true, volume: 0, role: original.role, transition: original.transition, caption: original.caption,
+  }, original.length);
+}
+
 type PreviewAudio = {
   context: AudioContext;
   media: HTMLVideoElement;
@@ -288,22 +290,6 @@ function setPreviewLevel(media: HTMLVideoElement, level: number, graph: PreviewA
   } else {
     media.volume = level;
   }
-}
-
-function Range({ label, min, max, value, suffix, onChange, disabled, bulk }: {
-  label: string; min: number; max: number; value: number; suffix: string;
-  onChange: (value: number) => void; disabled?: boolean;
-  bulk?: { label: string; description: string; apply: () => void };
-}) {
-  return <div className="min-w-0 rounded-lg bg-black/20 px-3 py-2 text-sm text-zinc-300">
-    <label className="block">
-      <span className="flex items-center justify-between gap-2">{label}<span className="tabular-nums text-white">{Number(value.toFixed(2))}{suffix}</span></span>
-      <input className="mt-1 h-8 w-full accent-violet-400" type="range" min={min} max={Math.max(min, max)}
-        step={suffix === "s" ? 0.01 : 1} value={value} onChange={(event) => onChange(event.target.valueAsNumber)} disabled={disabled || max <= min} />
-    </label>
-    {bulk && <button type="button" className="flex min-h-11 items-center rounded px-1 text-xs font-medium text-violet-200 hover:text-white focus-visible:outline-2 focus-visible:outline-violet-400 disabled:opacity-40"
-      aria-label={bulk.description} disabled={disabled} onClick={bulk.apply}>{bulk.label}</button>}
-  </div>;
 }
 
 function TimelineClip({ clip, index, url, selected, disabled, onSelect }: {
@@ -358,6 +344,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [command, setCommand] = useState("");
+  // Which three example prompts are showing; Shuffle picks others.
+  const [shownExamples, setShownExamples] = useState([0, 1, 2]);
   const [previousSongs, setPreviousSongs] = useState<string[]>([]);
   const [exported, setExported] = useState<ReelExport | null>(null);
   const [lastRendered, setLastRendered] = useState<(Asset & { seconds: number }) | null>(null);
@@ -375,7 +363,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [report, setReport] = useState<Report | null>(null);
   const [historySize, setHistorySize] = useState(0);
   const [creatingReel, setCreatingReel] = useState(false);
-  const [review, setReview] = useState<Review | null>(null);
   const [versions, setVersions] = useState<Version[]>([]);
   const [compare, setCompare] = useState<[string, string] | null>(null);
   const [progress, setProgress] = useState<{ fraction: number; remaining: number | null } | null>(null);
@@ -401,8 +388,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const overRenderLimit = exceedsReelLimit(project);
   const previewVolume = Math.min(1, (sharedPreviewVolume ?? selected?.volume ?? 100) / 100);
   const suggestions = exported?.suggestions ?? [];
-  const videoCount = project.clips.filter((clip) => clip.kind === "video").length;
-  const photoCount = project.clips.length - videoCount;
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
@@ -528,11 +513,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     }
   }
 
-  function applySharedPreviewVolume(volume: number | null) {
-    setSharedPreviewVolume(volume);
-    if (video.current) setupPreviewAudio(video.current, Math.min(1, (volume ?? selected?.volume ?? 100) / 100));
-  }
-
   useEffect(() => {
     if (!animation) return;
     let active = true;
@@ -618,14 +598,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
-
-  function updateClips(update: (clip: Clip) => Clip, all = false) {
-    change((current) => ({ ...current, clips: current.clips.map((clip) => all || clip.id === selected.id ? update(clip) : clip) }));
-  }
-
-  function editClip(patch: Partial<Clip>) {
-    updateClips((clip) => ({ ...clip, ...patch }));
-  }
 
   function reorder(from: number, to: number) {
     if (from < 0 || to < 0 || to >= project.clips.length || from === to) return;
@@ -753,12 +725,14 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setDrive((current) => page && current ? { ...result, files: [...current.files, ...result.files] } : result);
   }
 
-  async function applyAiEdit(text?: string, reel = reelId) {
+  async function applyAiEdit(text?: string, reel = reelId, brief?: string) {
+    // The AI decides every effect from the prompt, so all of them are available to it. Before shots still stay original.
+    const base: Project = { ...project, effects: allEffects, enhanceAfter: true };
     // Frames are sent for typed edits too, so requests like “use the foam part of clip 2” can be seen.
     setBusy("Looking through your media…");
-    const frames = await sampleProject(project, urls);
-    setBusy(text ? "Applying your edit…" : "Planning your reel…");
-    const result = await api<Plan>("draft", { project, selected: selected?.id ?? null, command: text, frames, reel });
+    const frames = await sampleProject(base, urls);
+    setBusy(text ? "Applying your changes…" : "Planning your reel…");
+    const result = await api<Plan>("draft", { project: base, selected: null, command: text, frames, reel, brief: brief || undefined });
     change(() => result.project, true);
     if (result.costs) setCosts(result.costs);
     setDrive(null);
@@ -795,88 +769,94 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     return { timeline: animated, skipped };
   }
 
-  /** Find plates, let the owner confirm them, and return the timeline with blur boxes, or null if cancelled. */
-  async function checkPlates(timeline: Project, reel: string): Promise<Project | null> {
-    setBusy("Checking shots for number plates…");
-    const problems = new Set<string>();
-    const items: PlateReviewItem[] = [];
-    for (const clip of timeline.clips) {
-      const frames = await plateFrames(clip, urlsRef.current[clip.asset]);
-      if (!frames.length) {
-        problems.add(`“${clip.name}” couldn't be read on this device to look for plates. Check it by eye and add a blur box if needed.`);
-        continue;
-      }
-      let boxes: BlurBox[] = [];
-      try {
-        const result = await api<PlateResponse>("plates", { reel, frames });
-        boxes = result.boxes;
-        setCosts(result.costs);
-      } catch (reason) {
-        problems.add(reason instanceof Error ? reason.message : "Automatic plate detection failed.");
-      }
-      const tracks = groupPlates(boxes);
-      const busiest = frames.reduce((best, frame) =>
-        boxes.filter((box) => box.t === frame.t).length > boxes.filter((box) => box.t === best.t).length ? frame : best, frames[Math.floor(frames.length / 2)]);
-      for (const track of tracks) track.rep = track.boxes.find((box) => box.t === busiest.t) ?? track.boxes[0];
-      items.push({
-        clipId: clip.id, name: clip.name, frame: { jpeg: busiest.jpeg, t: busiest.t }, tracks,
-        manual: clip.blur.filter((box) => box.t === null && !boxes.length),
-      });
+  /** Swap shots for AI neon versions, within the reel's budget. */
+  async function addNeon(timeline: Project, ids: string[], reel: string, spent: number) {
+    const skipped: string[] = [];
+    let left = REEL_BUDGET_USD - spent;
+    const chosen: Clip[] = [];
+    for (const id of ids) {
+      const clip = timeline.clips.find((item) => item.id === id);
+      if (!clip) continue;
+      const problem = neonProblem(timeline, clip);
+      if (problem) { skipped.push(`“${clip.name}” didn't get neon streaks: ${problem}.`); continue; }
+      const cost = neonCost(clip);
+      if (cost > left + 1e-9) { skipped.push(`Neon streaks on “${clip.name}” (${formatUsd(cost)}) were skipped to stay within the ${formatUsd(REEL_BUDGET_USD)} budget.`); continue; }
+      left -= cost;
+      chosen.push(clip);
     }
-    setBusy("Waiting for your number-plate check…");
-    const decision = await new Promise<PlateDecision>((resolve) => setReview({ items, message: [...problems].join(" "), resolve }));
-    setReview(null);
-    if (!decision) return null;
-    const blurById = new Map(decision.items.map((item) => [item.clipId,
-      decision.blur ? [...item.tracks.filter((track) => track.on).flatMap((track) => track.boxes), ...item.manual] : []]));
-    const clips = timeline.clips.map((clip) => ({ ...clip, blur: (blurById.get(clip.id) ?? clip.blur).slice(0, MAX_BLUR_BOXES) }));
-    const checked = { ...timeline, clips, plateCheck: markPlatesReviewed({ ...timeline, clips }) };
-    change(() => checked, true);
-    return checked;
+    if (!chosen.length) return { timeline, skipped };
+    setBusy(`Adding neon streaks to ${chosen.length} shot${chosen.length > 1 ? "s" : ""} with AI… usually 2–5 minutes. Keep this tab open.`);
+    const results = await Promise.allSettled(chosen.map(async (clip) => {
+      const ticket = await api<Ticket>("neon", { clip, reel, enhanceAfter: timeline.enhanceAfter });
+      setCosts(ticket.costs);
+      const media = await waitForAnimation(ticket, 10);
+      setUrls((all) => ({ ...all, [media.asset]: media.url }));
+      return [clip.id, neonClip(clip, media.asset, await readDuration(media.url))] as const;
+    }));
+    const replacements = new Map(results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []));
+    for (const [index, result] of results.entries()) {
+      if (result.status === "fulfilled") continue;
+      skipped.push(`“${chosen[index].name}” kept its original look: ${result.reason instanceof Error ? result.reason.message : "unknown error"}`);
+    }
+    if (!replacements.size) return { timeline, skipped };
+    const updated = { ...timeline, clips: timeline.clips.map((clip) => replacements.get(clip.id) ?? clip) };
+    change(() => updated, true);
+    return { timeline: updated, skipped };
   }
 
-  async function renderChecked(timeline: Project, reel: string, label: string) {
-    const checked = platesReviewed(timeline) ? timeline : await checkPlates(timeline, reel);
-    if (!checked) {
-      setNote("Export cancelled. Your edit is still on the timeline.");
-      return null;
-    }
+  async function withNeon(timeline: Project, ids: string[], reel: string) {
+    if (!ids.length || !timeline.effects.neon) return { timeline, skipped: [] as string[] };
+    const summary = await api<CostSummary>("costs", { reel });
+    setCosts(summary);
+    return addNeon(timeline, ids, reel, summary.reel);
+  }
+
+  async function exportReel(timeline: Project, label: string) {
     setBusy("Exporting your reel… Keep this tab open.");
-    await render(checked, label);
-    return checked;
+    await render(timeline, label);
+    return timeline;
   }
 
-  async function createAiReel() {
+  /** A follow-up prompt: apply the change and export straight away as a new version. */
+  async function reviseReel(text: string) {
+    const result = await applyAiEdit(text);
+    const animated = await animatePhotos(result.project, result.animate, reelId, result.costs?.reel ?? 0);
+    const neon = await withNeon(animated.timeline, result.neon, reelId);
+    await exportReel(neon.timeline, text);
+    const skipped = [...animated.skipped, ...neon.skipped].join(" ");
+    setNote(`${result.note || "Changes applied."} The new version is ready; compare it with earlier ones under Versions.${skipped ? ` ${skipped}` : ""}`);
+  }
+
+  async function createAiReel(brief: string) {
     const reel = crypto.randomUUID();
     setReelId(reel);
     setReport(null);
-    const plan = await applyAiEdit(undefined, reel);
+    const plan = await applyAiEdit(undefined, reel, brief);
     const spent = plan.costs?.reel ?? 0;
-    const { timeline, skipped } = await animatePhotos(plan.project, plan.animate, reel, spent);
-    let rendered: Project | null;
+    const animated = await animatePhotos(plan.project, plan.animate, reel, spent);
+    const neon = await withNeon(animated.timeline, plan.neon, reel);
+    const timeline = neon.timeline;
+    const skipped = [...animated.skipped, ...neon.skipped];
     try {
-      rendered = await renderChecked({ ...timeline, plateCheck: null }, reel, "AI reel");
+      await exportReel(timeline, "AI reel");
     } catch (reason) {
       const detail = reason instanceof Error ? reason.message : "The render failed.";
       throw new Error(`The AI edit is saved on your timeline. ${detail} Tap Export to retry.`);
     }
-    if (!rendered) return;
     const summary = await api<CostSummary>("costs", { reel }).catch(() => null);
     if (summary) setCosts(summary);
-    setNote("");
     setReport({
       seconds: totalSeconds(timeline),
       note: plan.note,
       removed: plan.removed,
       skipped,
       cost: summary?.reel ?? null,
-      plates: rendered.clips.reduce((total, clip) => total + groupPlates(clip.blur.filter((box) => box.t !== null)).length +
-        clip.blur.filter((box) => box.t === null).length, 0),
     });
   }
 
   async function render(timeline: Project, label: string) {
-    const result = await api<ReelExport>("render", { project: timeline, previous: previousSongs });
+    const overlays = await makeOverlays(timeline);
+    const result = await api<ReelExport>("render", { project: timeline, previous: previousSongs, overlays });
     const now = timestamp();
     setVersions((all) => [{
       id: crypto.randomUUID(), n: (all[0]?.n ?? 0) + 1, at: now, label, asset: result.asset, url: result.url, signedAt: now,
@@ -942,10 +922,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   }
 
   const locked = !loaded || Boolean(busy || animation);
-  const photoUrls = project.clips.filter((clip) => clip.kind === "image" && urls[clip.asset]).map((clip) => urls[clip.asset]);
-  const firstVideo = project.clips.find((clip) => clip.kind === "video" && urls[clip.asset]);
-  const previewShots = { first: photoUrls[0], second: photoUrls[1], video: firstVideo && urls[firstVideo.asset] };
   const canDock = Boolean(lastRendered && previewScrolledPast);
+  const hasReel = versions.length > 0;
   // The floating preview would cover the side-by-side comparison.
   const docked = canDock && !dockDismissed && !compare;
   const showingExport = Boolean(lastRendered && previewExport && !docked);
@@ -978,7 +956,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         }} />;
   }
 
-  return <div className="space-y-4 pb-8" aria-busy={locked}>
+  return <div className={`space-y-4 pb-8 ${captionFont.variable}`} aria-busy={locked}>
     <header className="space-y-1">
       <div className="flex items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Video Editor</h1>
@@ -996,7 +974,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         <span className="mx-1.5">·</span>This month <span className="font-medium text-white">{formatUsd(costs.month)}</span>
       </p>}
     </header>
-    {guide && !review && <EditorGuide onClose={() => toggleGuide(false)} />}
+    {guide && <EditorGuide onClose={() => toggleGuide(false)} />}
     {(busy || animation || note || error) && <div role={error ? "alert" : "status"}
       className={`rounded-lg border px-3 py-2 text-sm ${error ? "border-red-400/40 text-red-200" : "border-white/10 text-zinc-200"} ${progress ? "fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top))] z-40 mx-auto max-w-lg bg-[#15151b]/95 shadow-2xl shadow-black/60 backdrop-blur" : ""}`}>
       <div className="flex items-center gap-2">
@@ -1032,7 +1010,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         </ul>
         <p className="mt-1 text-xs text-zinc-400">Tap Undo to bring them back.</p>
       </div>}
-      <p className="text-zinc-300">{report.plates ? `Blurred ${report.plates} number plate${report.plates > 1 ? "s" : ""}.` : "No number plates blurred."}</p>
       {report.skipped.map((text) => <p key={text} className="text-amber-200">{text}</p>)}
     </section>}
     <div className="grid gap-4 xl:grid-cols-[minmax(19rem,0.8fr)_minmax(0,1.2fr)]">
@@ -1141,15 +1118,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                 </div>
               </SortableContext>
             </DndContext>
-            <button type="button" disabled={locked} data-guide="create"
-              className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-5 text-sm font-semibold text-white shadow-lg shadow-violet-900/40 transition hover:from-violet-500 hover:to-fuchsia-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-300 disabled:opacity-50 sm:w-auto"
-              onClick={() => void run("Starting your reel…", async () => {
-                setCreatingReel(true);
-                try { await createAiReel(); } finally { setCreatingReel(false); }
-              })}>
-              {creatingReel ? <LoaderCircle className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
-              {creatingReel ? "Creating AI reel…" : "Create AI reel"}
-            </button>
           </> : <p className="rounded-lg border border-dashed border-white/15 p-3 text-sm text-zinc-400">Choose media to start your timeline.</p>}
           {selected && <div className="space-y-3 border-t border-white/10 pt-3" data-guide="clip">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1160,128 +1128,64 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                 <button className={button} disabled={locked} title="Remove clip" aria-label="Remove clip" onClick={() => change((current) => ({ ...current, clips: current.clips.filter((clip) => clip.id !== selected.id) }))}><Trash2 className="size-4" /></button>
               </div>
             </div>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <label className="text-sm text-zinc-300">Shot type
-                <select className={input + " mt-1"} disabled={locked} value={selected.role ?? ""}
-                  onChange={(event) => editClip({ role: (event.target.value || null) as Role | null })}>
-                  <option value="">Untagged</option>
-                  {(Object.keys(ROLE_LABELS) as Role[]).map((role) => <option key={role} value={role}>{ROLE_LABELS[role]}</option>)}
-                </select>
-              </label>
-              {selected.kind === "video" && (project.effects.speedRamp || project.effects.slowMo || selected.speed !== "normal") &&
-                <label className="text-sm text-zinc-300">Speed
-                  <select className={input + " mt-1"} disabled={locked} value={selected.speed}
-                    onChange={(event) => updateClips((clip) => setClipSpeed(clip, event.target.value as Clip["speed"]))}>
-                    <option value="normal">Normal</option>
-                    {(project.effects.slowMo || selected.speed === "slow") && <option value="slow">Slow-mo (0.5×)</option>}
-                    {(project.effects.speedRamp || selected.speed === "fast") && <option value="fast">Fast (2×)</option>}
-                    {(project.effects.speedRamp || selected.speed === "ramp") && <option value="ramp">Speed ramp (fast → slow)</option>}
-                  </select>
-                </label>}
-              {selected.kind === "video" && <p className="rounded-lg border border-white/10 bg-white/5 p-3 text-sm text-zinc-300 sm:col-span-2">
-                {sourceSeconds(selected) >= selected.sourceLength - 0.1 ? `Using the whole ${formatTime(selected.sourceLength)} clip.`
-                  : `Using ${formatTime(sourceSeconds(selected))} of this ${formatTime(selected.sourceLength)} clip.`} Create AI reel picks the best part of each video for you,
-                or type something like “use the foam part of clip {selectedIndex + 1}” below.
-              </p>}
-              {selected.kind === "image" && <Range label="Photo duration" suffix="s" min={MIN_CLIP_SECONDS}
-                max={clipDurationLimit(selected)} value={selected.length} disabled={locked}
-                onChange={(length) => updateClips((clip) => setClipDuration(clip, length))}
-                bulk={photoCount > 1 ? {
-                  label: "Apply to all photos", description: "Apply duration to all photos",
-                  apply: () => updateClips((clip) => clip.kind === "image" ? setClipDuration(clip, selected.length) : clip, true),
-                } : undefined} />}
-              {(selected.kind === "video" || sharedPreviewVolume !== null) && <Range
-                label={sharedPreviewVolume === null ? "Preview audio" : "Shared preview audio"} suffix="%" min={0}
-                max={sharedPreviewVolume === null ? 150 : 100} value={sharedPreviewVolume ?? selected.volume} disabled={locked}
-                onChange={(volume) => {
-                  if (sharedPreviewVolume !== null) {
-                    applySharedPreviewVolume(volume);
-                  } else {
-                    if (video.current) setupPreviewAudio(video.current, Math.min(1, volume / 100));
-                    editClip({ volume });
-                  }
-                }}
-                bulk={sharedPreviewVolume === null ? {
-                  label: "Apply to all videos", description: "Apply preview audio to all videos",
-                  apply: () => applySharedPreviewVolume(Math.round(previewVolume * 100)),
-                } : {
-                  label: "Use individual levels", description: "Use individual preview audio levels",
-                  apply: () => applySharedPreviewVolume(null),
-                }} />}
-              {canEnhance(project, selected) && <Range label="Brightness" suffix="%" min={-20} max={20} value={selected.brightness} disabled={locked} onChange={(brightness) => editClip({ brightness })} />}
-              <label className="text-sm text-zinc-300">Transition into clip
-                <select className={input + " mt-1"} disabled={locked} value={selected.transition}
-                  onChange={(event) => editClip({ transition: event.target.value as Clip["transition"] })}>
-                  <option value="cut">Cut</option>
-                  <option value="fade">Fade in from black</option>
-                  {(project.effects.flash || selected.transition === "flash") && <option value="flash">Flash</option>}
-                  {(project.effects.whip || selected.transition === "whip") && <option value="whip">Whip</option>}
-                </select>
-              </label>
-              <div className="flex flex-wrap gap-x-4">
-                {selected.kind === "image" && !selected.punch && <label className="flex min-h-11 items-center gap-2 text-sm">
-                  <input type="checkbox" className="size-4 accent-violet-400" disabled={locked} checked={selected.motion} onChange={(event) => editClip({ motion: event.target.checked })} /> Gentle photo zoom
-                </label>}
-                {(project.effects.punchIn || selected.punch) && <label className="flex min-h-11 items-center gap-2 text-sm">
-                  <input type="checkbox" className="size-4 accent-violet-400" disabled={locked} checked={selected.punch} onChange={(event) => editClip({ punch: event.target.checked })} /> Zoom punch-in
-                </label>}
-              </div>
-            </div>
-            {selected.kind === "image" && canEnhance(project, selected) && project.effects.animate && <button className={button}
-              disabled={locked || !animationEnabled || project.clips.length >= MAX_CLIPS || (costs !== null && costs.reel + ANIMATION_COST_USD > REEL_BUDGET_USD)}
-              onClick={() => void run("Submitting animation…", async () => {
-                const ticket = await api<Ticket>("animate", { asset: selected.asset, reel: reelId });
-                setCosts(ticket.costs);
-                setAnimation({ id: ticket.id, signature: ticket.signature, clip: selected });
-              })}><Sparkles className="size-4" /> Animate photo · {formatUsd(ANIMATION_COST_USD)}</button>}
           </div>}
         </section>
 
-        <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Reel style" data-guide="style">
-          <h2 className="font-medium">Reel style</h2>
-          <div>
-            <p className="text-sm text-zinc-300">Effects the AI can use</p>
-            <p className="mb-2 text-xs text-zinc-500">{previewShots.first ? "Previews use your own shots." : "Previews use the QTM NSX until you add media."} Tap to turn an effect on or off.</p>
-            <EffectStyles />
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              {EFFECTS.map((effect) => {
-                const needsEnhance = ENHANCING_EFFECTS.includes(effect);
-                const unavailable = (needsEnhance && !project.enhanceAfter) || (effect === "animate" && !animationEnabled);
-                const on = project.effects[effect] && !unavailable;
-                const note = effect === "animate" && !animationEnabled ? "Needs fal.ai set up"
-                  : needsEnhance && !project.enhanceAfter ? "Turn on Enhance after shots" : undefined;
-                return <EffectCard key={effect} effect={effect} label={EFFECT_LABELS[effect]} on={on} disabled={locked || unavailable} note={note}
-                  first={previewShots.first} second={previewShots.second} video={previewShots.video}
-                  onToggle={() => change((current) => ({ ...current, effects: { ...current.effects, [effect]: !current.effects[effect] } }))} />;
-              })}
+        <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Create with AI" data-guide="create">
+          <div className="flex items-center gap-2"><Sparkles className="size-4 text-violet-300" /><h2 className="font-medium">{hasReel ? "Change your reel" : "Describe your reel"}</h2></div>
+          <textarea className={input + " min-h-28 resize-y py-2"} aria-label="Prompt" maxLength={600} value={command} disabled={locked}
+            onChange={(event) => setCommand(event.target.value)}
+            placeholder={hasReel ? "Describe what to change, or tap an example below" : "Describe the reel you want, or tap an example below"} />
+          <div className="space-y-2" aria-label="Example prompts">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-medium tracking-wide text-zinc-400 uppercase">{hasReel ? "Try a change" : "Try one of these"}</p>
+              <button type="button" disabled={locked} aria-label="Show other example prompts"
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3 text-sm text-violet-200 hover:bg-white/5 hover:text-white disabled:opacity-40"
+                onClick={() => setShownExamples(() => {
+                  const pool = hasReel ? CHANGE_EXAMPLES : EXAMPLES;
+                  const showing = new Set(shownExamples.map((index) => index % pool.length));
+                  const fresh = [...pool.keys()].filter((index) => !showing.has(index)).sort(() => Math.random() - 0.5);
+                  return fresh.slice(0, 3);
+                })}><Shuffle className="size-4" /> Shuffle</button>
             </div>
+            {shownExamples.map((index) => {
+              const pool = hasReel ? CHANGE_EXAMPLES : EXAMPLES;
+              const example = pool[index % pool.length];
+              return <button key={example} type="button" disabled={locked}
+                className={`block w-full rounded-xl border px-3 py-2.5 text-left text-sm leading-snug transition disabled:opacity-40 ${command === example ? "border-violet-400 bg-violet-500/20 text-white" : "border-white/10 bg-white/5 text-zinc-200 hover:bg-white/10"}`}
+                onClick={() => setCommand(example)}>{example}</button>;
+            })}
           </div>
-          <div className="space-y-1">
-            <label className="flex min-h-11 items-center gap-2 text-sm"><input className="size-4 accent-violet-400" type="checkbox" checked={project.enhanceAfter} disabled={locked}
-              onChange={(event) => change((current) => ({ ...current, enhanceAfter: event.target.checked }))} /> Enhance after shots</label>
-            <p className="text-xs text-zinc-400">
-              {project.enhanceAfter
-                ? "After shots can get a light colour grade and AI photo motion. Before and process shots always stay original."
-                : "Every shot keeps its original look. Turn this on to allow a light colour grade and AI photo motion on after shots only."}
-              {project.enhanceAfter && !animationEnabled && " AI photo motion needs fal.ai to be configured."}
-            </p>
-            <label className="flex min-h-11 items-center gap-2 text-sm"><input className="size-4 accent-violet-400" type="checkbox" checked={project.logo} disabled={locked}
-              onChange={(event) => change((current) => ({ ...current, logo: event.target.checked }))} /> QTM Detailing end card</label>
+          <label className="flex min-h-11 items-center gap-2 text-sm"><input className="size-4 accent-violet-400" type="checkbox" checked={project.logo} disabled={locked}
+            onChange={(event) => change((current) => ({ ...current, logo: event.target.checked }))} /> QTM logo at the end</label>
+          <div className="grid gap-2">
+            <button type="button" disabled={locked || !project.clips.length}
+              className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-5 text-base font-semibold text-white shadow-lg shadow-violet-900/40 transition hover:from-violet-500 hover:to-fuchsia-500 disabled:opacity-50"
+              onClick={() => {
+                const prompt = command.trim();
+                if (hasReel) {
+                  if (!prompt) { setError("Type what you'd like to change first. Fix: describe the change, or tap Start over to make a new reel."); return; }
+                  void run("Applying your changes…", () => reviseReel(prompt));
+                } else {
+                  void run("Starting your reel…", async () => {
+                    setCreatingReel(true);
+                    try { await createAiReel(prompt); setCommand(""); } finally { setCreatingReel(false); }
+                  });
+                }
+              }}>
+              {creatingReel ? <LoaderCircle className="size-5 animate-spin" /> : <Sparkles className="size-5" />}
+              {creatingReel ? "Creating your reel…" : hasReel ? "Apply changes" : "Create AI reel"}
+            </button>
+            {hasReel && <button type="button" className={button} disabled={locked || !project.clips.length}
+              onClick={() => void run("Starting a new reel…", async () => {
+                setCreatingReel(true);
+                try { await createAiReel(command.trim()); setCommand(""); } finally { setCreatingReel(false); }
+              })}><Sparkles className="size-4" /> Start over with this prompt</button>}
           </div>
-          <form className="flex flex-wrap gap-2" data-guide="command" onSubmit={(event) => {
-            event.preventDefault();
-            const text = command.trim();
-            if (text) void run("Applying edit…", async () => {
-              const result = await applyAiEdit(text);
-              // Export straight away so the revised reel can be watched and compared with the last version.
-              const exportedVersion = await renderChecked(result.project, reelId, `AI edit: “${text}”`);
-              if (exportedVersion) setNote(`${result.note || "Edit applied."} The revised reel is ready; compare it with earlier versions under Versions.`);
-            });
-          }}>
-            <input className={input + " min-w-0 flex-1 basis-44"} aria-label="Edit command" maxLength={400} value={command} disabled={locked || !project.clips.length}
-              onChange={(event) => setCommand(event.target.value)} placeholder="Make it faster, or put the reveal last" />
-            <button className={button} type="submit" disabled={locked || !project.clips.length || !command.trim()}><Sparkles className="size-4" /> Apply edit</button>
-          </form>
+          <p className="text-xs text-zinc-500">
+            {project.clips.length ? "The AI picks the order, pacing, cuts, captions and effects. Before shots always stay original." : "Add your photos and clips first."}
+            {" "}Neon streaks cost about {formatUsd(neonCost({ kind: "image", length: 3, speed: "normal", sourceLength: 3 }))} per shot{animationEnabled ? "" : " (needs fal.ai set up)"}. Every reel stays under {formatUsd(REEL_BUDGET_USD)}.
+          </p>
         </section>
       </div>
     </div>
@@ -1293,7 +1197,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       {overRenderLimit && <p className="text-sm text-amber-200">Trim the timeline to 60 seconds or less.</p>}
       <div className="grid gap-2">
         <button className={`${wide} bg-violet-600 hover:bg-violet-500`} disabled={locked || !project.clips.length || overRenderLimit}
-          onClick={() => void run("Exporting your reel… Keep this tab open.", async () => { await renderChecked(project, reelId, "Your edits"); })}><Clapperboard className="size-5" /> {exported ? "Export again" : "Export"}</button>
+          onClick={() => void run("Exporting your reel… Keep this tab open.", async () => { await exportReel(project, "Your edits"); })}><Clapperboard className="size-5" /> {exported ? "Export again" : "Export"}</button>
         {exported && <>
           {!showingExport && !docked && <button className={`${wide} bg-zinc-700 hover:bg-zinc-600`} onClick={() => {
             setPreviewExport(true);
@@ -1323,23 +1227,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       onCompare={(id) => void run("Opening versions…", () => compareVersion(id))}
       onRestore={(id) => void run("Restoring version…", () => restoreVersion(id))} />}
 
-    {review && <PlateReview items={review.items} message={review.message} onDecide={review.resolve} />}
-    {suggestions.length > 0 && <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Music suggestions" data-guide="music">
-      <div className="flex items-center gap-2"><Music2 className="size-4 text-violet-300" /><h2 className="font-medium">Music suggestions</h2></div>
-      <p className="text-sm text-zinc-400">Business accounts only get commercially cleared music, so search these styles in the Edits or Instagram audio library. The example songs show the sound to look for; if one isn’t in your library, search the style instead. The reel is cut to a 124 BPM beat; tracks near the BPM shown line up best.</p>
-      <ul className="grid gap-2 md:grid-cols-2">
-        {suggestions.map((song) => <li key={song.style} className="space-y-1 rounded-lg border border-white/10 bg-black/15 p-3">
-          <p className="break-words text-sm font-semibold">{song.style}</p>
-          <p className="text-xs text-violet-300">Search “{song.search}” · ~{song.bpm} BPM</p>
-          {song.examples?.length ? <div className="text-sm">
-            <p className="text-xs text-zinc-500">Songs in this style</p>
-            <ul className="mt-0.5 space-y-0.5">{song.examples.map((track) => <li key={track} className="flex gap-1.5 text-zinc-200"><Music2 className="mt-1 size-3 shrink-0 text-violet-300" aria-hidden="true" />{track}</li>)}</ul>
-          </div> : null}
-          <p className="text-sm text-zinc-300">{song.section}</p>
-          <p className="text-sm text-zinc-300"><span className="mr-2 font-semibold tabular-nums text-white">{formatTime(song.time)}</span>{song.sync}</p>
-        </li>)}
-      </ul>
-    </section>}
 
   </div>;
 }

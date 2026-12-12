@@ -6,13 +6,13 @@ const STEPS: Record<string, string> = {
   sign: "Opening a media file",
   costs: "Loading AI costs",
   draft: "Planning the reel",
-  plates: "Checking number plates",
   animate: "Animating the photo",
   "animation-status": "Checking the photo animation",
   render: "Rendering the reel",
   "drive-list": "Opening Google Drive",
   "drive-import": "Importing from Google Drive",
   "drive-stream": "Opening the Drive video",
+  neon: "Adding neon streaks",
   "drive-save": "Saving to Google Drive",
 };
 
@@ -38,7 +38,6 @@ function describeIssue(issue: z.core.$ZodIssue, body: Body) {
       case "length": return `${clip} has a duration outside 0.25–60 seconds. Fix: set its duration between 0.25 and 60 seconds.`;
       case "start": return `${clip} has a trim start outside the video. Fix: move Trim start back to the beginning.`;
       case "name": return `${clip} has a file name over 200 characters. Fix: rename the file shorter and add it again.`;
-      case "blur": return `${clip} has too many blur boxes (60 max). Fix: remove some in the number-plate check.`;
       case undefined: return `${clip} is trimmed past the end of its video (start + duration × speed is longer than the clip). Fix: shorten its duration, move Trim start earlier, or set Speed to Normal.`;
       default: return `${clip} has an invalid ${String(field)} (${issue.message}). ${RELOAD}`;
     }

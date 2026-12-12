@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { requireAdmin } from "@/lib/supabase/admin";
 import { downloadReelDriveFile, findFolderByPath, getDriveVideoAccess, getDriveRootFolderName, listReelDriveFiles, saveReelToDrive } from "@/lib/google-drive";
-import { ANIMATION_COST_USD, assetId, BUCKET, canEnhance, MAX_FILE_BYTES, projectSchema, exceedsReelLimit, REEL_BUDGET_USD, formatUsd } from "@/lib/video/project";
+import {
+  ANIMATION_COST_USD, assetId, BUCKET, canEnhance, clipSchema, MAX_FILE_BYTES, neonCost, neonProblem, projectSchema, exceedsReelLimit,
+  REEL_BUDGET_USD, formatUsd,
+} from "@/lib/video/project";
 import { planProject } from "@/lib/video/planning";
 import { suggestMusic } from "@/lib/video/music";
-import { renderVideo } from "@/lib/video/render";
-import { checkAnimation, requireAnimationTicket, submitAnimation } from "@/lib/video/animation";
-import { detectPlates } from "@/lib/video/plates";
+import { renderNeonSource, renderVideo, type Overlays } from "@/lib/video/render";
+import { checkAnimation, requireAnimationTicket, submitAnimation, submitNeon } from "@/lib/video/animation";
 import { describeError, describeZodError } from "@/lib/video/errors";
 
 export const runtime = "nodejs";
@@ -18,6 +20,17 @@ const driveId = z.string().regex(/^[A-Za-z0-9_-]{1,160}$/);
 const assetBody = z.object({ asset: assetId });
 const projectBody = z.object({ project: projectSchema });
 const ok = Response.json;
+/** Text drawn in the browser (captions, intro line, call to action) as transparent PNGs. */
+const overlayKey = z.string().regex(/^(intro|cta|caption:[\da-f-]{36})$/i);
+const pngData = z.string().max(400_000).regex(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/);
+
+function decodeOverlays(input: Record<string, string>): Overlays {
+  return Object.fromEntries(Object.entries(input).map(([key, value]) => {
+    const png = Buffer.from(value.slice(value.indexOf(",") + 1), "base64");
+    if (png.subarray(1, 4).toString() !== "PNG") throw new Error("A caption image was damaged on the way to the server. Fix: export again.");
+    return [key, png];
+  }));
+}
 
 export async function POST(request: Request, { params }: { params: Promise<{ operation: string }> }) {
   const { supabase, user } = await requireAdmin();
@@ -46,7 +59,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
     const sum = (rows: { amount_usd: number }[] | null) => (rows ?? []).reduce((total, row) => total + Number(row.amount_usd), 0);
     return { reel: sum(perReel.data), month: sum(monthly.data) };
   }
-  async function record(reel: string, operation: "plan" | "animate" | "plates", amount: number) {
+  async function record(reel: string, operation: "plan" | "animate" | "neon", amount: number) {
     if (amount <= 0) return;
     const { error } = await supabase.from("video_ai_costs").insert({ reel_id: reel, operation, amount_usd: Math.round(amount * 10000) / 10000 });
     if (error) console.error("QTM video cost not recorded", error.message);
@@ -101,8 +114,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
         return ok(await spend(reel));
       }
       case "draft": {
-        const { project, selected, command, frames, reel } = projectBody.extend({
+        const { project, selected, command, frames, reel, brief } = projectBody.extend({
           reel: assetId,
+          brief: z.string().trim().max(600).optional(),
           selected: assetId.nullable(), command: z.string().trim().min(1).max(400).optional(),
           frames: z.array(z.object({
             id: assetId,
@@ -111,27 +125,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
           })).max(48).optional(),
         }).parse(body);
         if (!project.clips.length) throw new Error("The timeline is empty. Fix: add photos or clips before using AI.");
-        const plan = await planProject(project, selected, command, frames);
+        const plan = await planProject(project, selected, command, frames, brief || undefined);
         await record(reel, "plan", plan.cost);
         return ok({ ...plan, costs: await spend(reel).catch(() => null) });
-      }
-      case "plates": {
-        const { reel, frames } = z.object({
-          reel: assetId,
-          frames: z.array(z.object({
-            t: z.number().min(0).max(3600).nullable(),
-            width: z.number().int().min(16).max(2048),
-            height: z.number().int().min(16).max(2048),
-            jpeg: z.string().max(600_000).regex(/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/),
-          })).min(1).max(8),
-        }).parse(body);
-        const before = await spend(reel);
-        if (before.reel >= REEL_BUDGET_USD) {
-          throw new Error(`This reel has used its ${formatUsd(REEL_BUDGET_USD)} AI budget, so plates weren't checked automatically. Fix: add blur boxes by hand in the plate check, or start a new reel.`);
-        }
-        const result = await detectPlates(frames);
-        await record(reel, "plates", result.cost);
-        return ok({ boxes: result.boxes, detector: result.detector, costs: { reel: before.reel + result.cost, month: before.month + result.cost } });
       }
       case "animate": {
         const { asset, reel } = assetBody.extend({ reel: assetId }).parse(body);
@@ -144,6 +140,21 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
         const ticket = await submitAnimation(user.id, await signed(asset));
         await record(reel, "animate", ANIMATION_COST_USD);
         return ok({ ...ticket, costs: { reel: before.reel + ANIMATION_COST_USD, month: before.month + ANIMATION_COST_USD } });
+      }
+      case "neon": {
+        const { clip, reel, enhanceAfter } = z.object({ clip: clipSchema, reel: assetId, enhanceAfter: z.boolean() }).parse(body);
+        const problem = neonProblem({ enhanceAfter }, clip);
+        if (problem) throw new Error(`“${clip.name}” can't get neon streaks: ${problem}. Fix: pick an after shot and turn on Enhance after shots.`);
+        const cost = neonCost(clip);
+        const before = await spend(reel);
+        if (before.reel + cost > REEL_BUDGET_USD + 1e-9) {
+          throw new Error(`This reel has used ${formatUsd(before.reel)} of its ${formatUsd(REEL_BUDGET_USD)} AI budget, and neon streaks on this shot cost ${formatUsd(cost)}. Fix: use a shorter shot, or start a new reel.`);
+        }
+        const segment = await renderNeonSource(clip, await read(clip.asset));
+        const source = await store(segment, "video/mp4");
+        const ticket = await submitNeon(user.id, source.url);
+        await record(reel, "neon", cost);
+        return ok({ ...ticket, costs: { reel: before.reel + cost, month: before.month + cost } });
       }
       case "animation-status": {
         const { id, signature } = z.object({ id: assetId, signature: z.string().length(64) }).parse(body);
@@ -159,16 +170,18 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
         return ok({ asset: id, url: await signed(id) });
       }
       case "render": {
-        const { project, previous } = projectBody.extend({
+        const { project, previous, overlays } = projectBody.extend({
           previous: z.array(z.string().max(120)).max(4).default([]),
+          overlays: z.record(overlayKey, pngData).default({}),
         }).parse(body);
+        if (Object.keys(overlays).length > 30) throw new Error("There are too many captions. Fix: keep captions on 12 shots or fewer.");
         if (!project.clips.length) throw new Error("The timeline is empty. Fix: add photos or clips first.");
         if (exceedsReelLimit(project)) throw new Error("The reel is longer than 60 seconds. Fix: shorten some clips or remove a few (the end card adds 2 seconds).");
         if (project.clips.some((clip) => clip.generated && !canEnhance(project, clip))) {
-          throw new Error("An AI-animated clip is on the timeline, but Enhance after shots is off or the clip isn't tagged After. Fix: turn on Enhance after shots and tag it After, or remove the clip.");
+          throw new Error("An AI-made clip is on the timeline but isn't an after shot, and before shots must stay original. Fix: remove that clip, or tap Start over to make the reel again.");
         }
         try {
-          const output = await renderVideo(project, read);
+          const output = await renderVideo(project, read, decodeOverlays(overlays));
           const exported = await store(output, "video/mp4");
           return ok({ ...exported, suggestions: suggestMusic(project, previous) });
         } catch (error) {

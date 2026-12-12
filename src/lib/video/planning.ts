@@ -2,7 +2,7 @@ import OpenAI from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import { z } from "zod";
 import {
-  BEAT_SECONDS, EFFECTS, LOGO_SECONDS, MAX_REEL_SECONDS, MIN_CLIP_SECONDS, REEL_BPM, canEnhance, clipDurationLimit,
+  BEAT_SECONDS, EFFECTS, INTRO_SECONDS, LOGO_SECONDS, fixedSeconds, neonProblem, MAX_REEL_SECONDS, MIN_CLIP_SECONDS, REEL_BPM, canEnhance, clipDurationLimit,
   exceedsReelLimit, roles, setClipDuration, SPEED_RATE, speeds, transitions, type Clip, type Project, type Removed,
 } from "./project";
 
@@ -19,16 +19,26 @@ const planSchema = z.object({
     punch: z.boolean().nullable(),
     transition: z.enum(transitions).nullable(),
     animate: z.boolean().nullable(),
+    neon: z.boolean().nullable(),
+    caption: z.string().nullable(),
     brightness: z.number().nullable(),
     volume: z.number().nullable(),
   })),
   logo: z.boolean().nullable(),
+  intro: z.boolean().nullable(),
+  outro: z.boolean().nullable(),
+  captions: z.boolean().nullable(),
+  grade: z.boolean().nullable(),
+  introText: z.string().nullable(),
+  ctaTitle: z.string().nullable(),
+  ctaSubtitle: z.string().nullable(),
   targetSeconds: z.number().nullable(),
   note: z.string(),
 });
 
 const limit = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
 const MAX_ANIMATIONS = 4;
+const MAX_NEON = 2;
 
 function fitDuration(clips: Clip[], seconds: number) {
   let remaining = limit(seconds, clips.length * MIN_CLIP_SECONDS, MAX_REEL_SECONDS);
@@ -68,17 +78,17 @@ function usageCost(usage: OpenAI.Responses.ResponseUsage | undefined) {
 }
 
 export type DraftFrame = { id: string; at: number | null; jpeg: string };
-export type PlanResult = { project: Project; note: string; removed: Removed[]; animate: string[]; cost: number };
+export type PlanResult = { project: Project; note: string; removed: Removed[]; animate: string[]; neon: string[]; cost: number };
 
 function fallbackPlan(project: Project, command?: string): PlanResult {
   if (command) throw new Error("Typed edits need OpenAI, which isn't set up. Fix: add OPENAI_API_KEY in Vercel (Settings → Environment Variables) and redeploy.");
-  const clips = snapToBeats(fitDuration(project.clips, 20 - (project.logo ? LOGO_SECONDS : 0)).map((clip) => ({
+  const clips = snapToBeats(fitDuration(project.clips, 20 - fixedSeconds(project)).map((clip) => ({
     ...clip, motion: clip.kind === "image", transition: "cut" as const,
   })));
-  return { project: { ...project, clips }, note: "Draft assembled with the QTM preset. OpenAI is unavailable.", removed: [], animate: [], cost: 0 };
+  return { project: { ...project, clips }, note: "Draft assembled with the QTM preset. OpenAI is unavailable.", removed: [], animate: [], neon: [], cost: 0 };
 }
 
-export async function planProject(project: Project, selected: string | null, command?: string, frames: DraftFrame[] = []): Promise<PlanResult> {
+export async function planProject(project: Project, selected: string | null, command?: string, frames: DraftFrame[] = [], brief?: string): Promise<PlanResult> {
   if (!process.env.OPENAI_API_KEY) return fallbackPlan(project, command);
   const enabled = EFFECTS.filter((effect) => project.effects[effect]);
   const client = new OpenAI({ maxRetries: 1, timeout: 45_000 });
@@ -88,12 +98,15 @@ export async function planProject(project: Project, selected: string | null, com
     store: false,
     instructions: [
       "You are the editor for QTM Detailing, a car detailing business. You turn raw job-site photos and clips into a punchy vertical Instagram/Facebook reel in the style of top detailing accounts.",
+      "When creating a reel, follow the owner's brief for the look, pace, length and effects. With no brief, use the QTM house style: logo intro, fast cuts on the beat with zoom punch-ins, speed ramps and a few flash or glitch cuts, a slow-mo reveal, the book-now ending, no captions and no neon. Set intro, outro, captions and grade to turn those reel-wide effects on or off (outro is the BOOK YOUR DETAIL / DM US NOW ending on the logo card). Set introText, ctaTitle or ctaSubtitle only when the brief asks for different wording, in uppercase.",
+      "The paid AI effects cost real money, so use them only when the brief asks: neon for neon, light streaks, glow or light painting; animate for moving or animated photos. Grade only when the brief asks for a richer, glossier or more cinematic look.",
       "You get the timeline as JSON and labeled frame samples. Video frames are labeled with their source time in seconds, so use them to pick the best moment in each video (foam, water beading, paint-correction 50/50s, the glossy reveal). A few frames cannot show everything in a video.",
       "Tag every clip with a role: before (dirty or untouched condition), process (washing, foaming, polishing, interior work) or after (finished result). Use null only if truly unclear.",
-      "Story: before shots first, then process, then the after reveal, ending on the strongest after shot. The QTM logo end card follows when logo is true and lasts 2 seconds.",
+      `Story: before shots first, then process, then the after reveal, ending on the strongest after shot. The QTM logo end card follows when logo is true and lasts ${LOGO_SECONDS} seconds; when intro is enabled a ${INTRO_SECONDS} second logo intro plays first.`,
       `Pacing: cut on a ${REEL_BPM} BPM house beat. Most clips 1 to 4 beats (0.5 to 2 seconds); give the final reveal more time. Total must stay under 60 seconds including the end card; usually 15 to 35 seconds, decide by how much good material there is.`,
       "You may drop clips that are blurry, too dark, shaky, near-duplicates or add nothing. Set keep false and give a short plain dropReason a customer could understand. Never drop more than half of the clips.",
-      `Only use these enabled effects: ${enabled.join(", ") || "none"}. speed: fast and ramp need speedRamp, slow needs slowMo (use it on beading, foam and reveals). punch needs punchIn (use on impact moments, not every clip). transition flash or whip need those effects; vary transitions and use cut often. animate needs animate and is only for after photos when enhanceAfter is true; pick at most ${MAX_ANIMATIONS} of the best after photos.`,
+      `Only use these enabled effects: ${enabled.join(", ") || "none"}. speed: fast and ramp need speedRamp, slow needs slowMo (use it on beading, foam and reveals). punch needs punchIn (use on impact moments, not every clip). transition flash or whip need those effects; glitch needs glitch (a quick RGB-split hit; use it on 2 to 4 hard cuts, ideally into after shots). Vary transitions and use cut often. animate needs animate and is only for after photos when enhanceAfter is true; pick at most ${MAX_ANIMATIONS} of the best after photos. neon needs neon and adds AI neon light streaks along the car's body lines; it is only for after shots when enhanceAfter is true and costs money, so set neon true on at most ${MAX_NEON} of the most striking after shots (exterior shots with clear body lines, ideally 3 seconds or longer) and null elsewhere.`,
+      "captions needs captions. If the brief says how many captions or where (for example a single caption at the end), follow that exactly; otherwise give 3 to 5 key clips a short punchy uppercase caption of 1 to 4 words in the style of detailing reels, for example FRESH OUT THE BAY, INSIDE & OUT, DEEP CLEAN, SHINE RESTORED, or the make and model of the car being detailed when you can clearly read it on that car (like VOLVO V40). Never copy other text seen in the footage, such as signs, posters or other cars, and never invent claims or prices. Use null for every other clip, and null for all clips when captions is not enabled.",
       "Never change brightness of before or process shots. Brightness may only be set for after shots when enhanceAfter is true.",
       "start is the source time in seconds where the used part of a video begins; null for photos. length is the output length in seconds.",
       "For a typed command, apply only what was asked and keep everything else unchanged with null values. If a selected clip is referenced, apply per-clip edits only to it. Use targetSeconds for a requested overall length.",
@@ -105,8 +118,8 @@ export async function planProject(project: Project, selected: string | null, com
       role: "user",
       content: [
         { type: "input_text", text: JSON.stringify({
-          task: command ?? "Create the reel", selected,
-          project: { ...project, plateCheck: undefined, clips: project.clips.map((clip) => ({ ...clip, blur: undefined })) },
+          task: command ?? (brief ? `Create the reel. Owner's brief: ${brief}` : "Create the reel in the QTM house style"), selected,
+          project,
         }) },
         ...frames.filter((frame) => project.clips.some((clip) => clip.id === frame.id)).flatMap((frame) => [
           { type: "input_text" as const, text: frame.at === null ? `Photo ${frame.id}` : `Clip ${frame.id} at ${frame.at.toFixed(1)}s` },
@@ -132,8 +145,17 @@ export async function planProject(project: Project, selected: string | null, com
     reason: patches.get(id)?.dropReason?.slice(0, 160) || "Left out to keep the reel tight.",
   }));
 
-  const effects = project.effects;
+  // Reel-wide effects follow the brief; null keeps the current setting.
+  const effects = {
+    ...project.effects,
+    intro: plan.intro ?? project.effects.intro,
+    outro: plan.outro ?? project.effects.outro,
+    captions: plan.captions ?? project.effects.captions,
+    grade: plan.grade ?? project.effects.grade,
+  };
+  const words = (value: string | null, fallback: string, max: number) => value?.trim() ? value.trim().toUpperCase().slice(0, max) : fallback;
   const animate: string[] = [];
+  const neon: string[] = [];
   const clips = ordered.filter((id) => !dropped.has(id)).map((id) => {
     const clip = clipsById.get(id)!;
     const patch = patches.get(id);
@@ -143,33 +165,49 @@ export async function planProject(project: Project, selected: string | null, com
     if ((speed === "fast" || speed === "ramp") && !effects.speedRamp) speed = "normal";
     if (speed === "slow" && !effects.slowMo) speed = "normal";
     let transition = patch.transition ?? clip.transition;
-    if ((transition === "flash" && !effects.flash) || (transition === "whip" && !effects.whip)) transition = "cut";
+    if ((transition === "flash" && !effects.flash) || (transition === "whip" && !effects.whip) || (transition === "glitch" && !effects.glitch)) transition = "cut";
     const punch = effects.punchIn && (patch.punch ?? clip.punch);
     const enhance = canEnhance(project, { role });
+    const caption = effects.captions ? (patch.caption === null ? (command ? clip.caption : null) : patch.caption.trim().toUpperCase().slice(0, 32) || null) : clip.caption;
     if (patch.animate && enhance && effects.animate && clip.kind === "image" && !clip.generated && animate.length < MAX_ANIMATIONS) {
       animate.push(clip.id);
     }
     const start = clip.kind === "image" ? 0 : limit(patch.start ?? clip.start, 0, Math.max(0, clip.sourceLength - MIN_CLIP_SECONDS * SPEED_RATE[speed]));
     const next: Clip = {
-      ...clip, role, speed, transition, punch, start,
+      ...clip, role, speed, transition, punch, start, caption,
       motion: clip.kind === "image" && !punch,
       volume: limit(patch.volume ?? clip.volume, 0, 150),
       brightness: enhance ? limit(patch.brightness ?? clip.brightness, -20, 20) : 0,
     };
-    return setClipDuration(next, patch.length ?? clip.length);
+    const sized = setClipDuration(next, patch.length ?? clip.length);
+    if (patch.neon && effects.neon && neon.length < MAX_NEON && !neonProblem(project, sized)) neon.push(clip.id);
+    return sized;
   });
 
+  // The model sometimes describes neon in its note without marking a shot, so honour an explicit request directly.
+  let neonNote = "";
+  if (effects.neon && !neon.length && /neon|light.?streak|light.?paint/i.test(command ?? brief ?? "")) {
+    const pick = clips.findLast((clip) => clip.role === "after" && !neonProblem(project, clip));
+    if (pick) neon.push(pick.id);
+    else neonNote = ` No neon streaks were added: they need an after shot that's a photo or a video of at least 3 seconds.`;
+  }
   const logo = plan.logo ?? project.logo;
-  const edited = { ...project, logo, clips: command ? clips : snapToBeats(clips) };
+  const edited = {
+    ...project, logo, effects, clips: command ? clips : snapToBeats(clips),
+    introText: words(plan.introText, project.introText, 24),
+    ctaTitle: words(plan.ctaTitle, project.ctaTitle, 28),
+    ctaSubtitle: words(plan.ctaSubtitle, project.ctaSubtitle, 28),
+  };
   const target = plan.targetSeconds ?? (exceedsReelLimit(edited) ? MAX_REEL_SECONDS : null);
   return {
     project: {
       ...edited,
-      clips: target === null ? edited.clips : fitDuration(edited.clips, Math.min(MAX_REEL_SECONDS, target) - (logo ? LOGO_SECONDS : 0)),
+      clips: target === null ? edited.clips : fitDuration(edited.clips, Math.min(MAX_REEL_SECONDS, target) - fixedSeconds(edited)),
     },
-    note: plan.note,
+    note: (neonNote ? plan.note.replace(/[^.]*neon[^.]*\.\s*/gi, "") : plan.note) + neonNote,
     removed,
     animate,
+    neon,
     cost,
   };
 }

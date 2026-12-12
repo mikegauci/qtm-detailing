@@ -12,40 +12,25 @@ const STEPS: Step[] = [
   },
   {
     target: "timeline", title: "2. Your timeline",
-    body: "Every photo and clip appears here as a card, with a Photo or Video badge. Hold Drag to reorder, and tap a card to edit it.",
+    body: "Every photo and clip appears here as a card. Hold Drag to reorder, or tap a card to move or remove it. Undo is at the top.",
     missing: "Add some media first and your cards appear here.",
   },
   {
-    target: "create", title: "3. Create AI reel",
-    body: "The one-tap option. The AI tags before/after shots, picks the best moments, cuts to the beat, adds effects, checks number plates with you, and exports the video. It costs a few cents and never more than $3 per reel.",
-    missing: "This button appears once you've added media.",
+    target: "create", title: "3. Describe your reel",
+    body: "Type what you want, or tap one of the example prompts (Shuffle shows more), then tap Create AI reel. The AI picks the order, cuts, captions and effects and exports the video. Every reel stays under $3.",
   },
   {
-    target: "clip", title: "4. Fine-tune a shot",
-    body: "Change the shot type, trim, speed, transition, or zoom punch-in for the selected card. Undo is at the top of the timeline.",
-    missing: "Tap a card on the timeline to see these settings.",
+    target: "create", title: "4. Ask for changes",
+    body: "Once a reel is made, type changes like “make it shorter” or “add neon to the last shot” and tap Apply changes. You get a new version straight away.",
   },
   {
-    target: "style", title: "5. Choose your effects",
-    body: "Each tile previews an effect. Tap to switch it on or off; the AI only uses the ones that are on. Enhance after shots allows a light colour grade, and before shots always stay original.",
+    target: "export", title: "5. Export and share",
+    body: "Download the MP4, share it to Instagram or save it to Drive. Export again after reordering or removing cards yourself.",
   },
   {
-    target: "command", title: "6. Ask for changes",
-    body: "Type plain requests like “make it faster” or “put the reveal last” and tap Apply edit. The AI re-exports the reel straight away so you can watch the change.",
-  },
-  {
-    target: "export", title: "7. Export and share",
-    body: "Export makes the silent MP4. You'll be asked to confirm number-plate blurring first. Then download it, share it to Instagram or save it to Drive.",
-  },
-  {
-    target: "versions", title: "8. Compare versions",
-    body: "Every export is saved as a version. Watch any of them, compare two side by side, or restore an older edit to the timeline.",
-    missing: "Versions appear here after your first export.",
-  },
-  {
-    target: "music", title: "9. Add music in Instagram",
-    body: "After exporting you'll get music styles with example songs at the reel's tempo. Add the track in Instagram or Edits.",
-    missing: "Music suggestions appear here after your first export.",
+    target: "versions", title: "6. Compare versions",
+    body: "Every export is saved as a version. Watch any of them, compare two side by side, or restore an older one.",
+    missing: "Versions appear here after your first reel.",
   },
 ];
 

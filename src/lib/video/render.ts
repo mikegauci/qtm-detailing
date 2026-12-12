@@ -2,7 +2,7 @@ import { readFile, writeFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
-import { LOGO_SECONDS, canEnhance, type BlurBox, type Clip, type Project } from "./project";
+import { INTRO_SECONDS, LOGO_SECONDS, canEnhance, heroClip, neonSeconds, neonStart, type Clip, type Project } from "./project";
 
 import { execFfmpeg, videoEncoder, videoSourceFormat } from "./ffmpeg";
 const width = 720;
@@ -11,57 +11,19 @@ const fps = 30;
 /** Ramp: first 40% of the output at 2x, the rest at 0.6x (matches SPEED_RATE.ramp = 1.16). */
 const RAMP_SPLIT = 0.4;
 
-type RenderClip = Pick<Clip, "kind" | "start" | "length" | "motion" | "brightness" | "transition" | "speed" | "punch" | "blur"> & {
+type RenderClip = Pick<Clip, "kind" | "start" | "length" | "motion" | "brightness" | "transition" | "speed" | "punch"> & {
   grade: boolean;
 };
 
-const clamp01 = (value: number) => Math.min(Math.max(value, 0), 1);
+/** A transparent PNG laid over a clip: text, or the glowing logo. y is the top edge as a share of the frame height. */
+type Layer = { png: Buffer; y: number; at?: number; glitch?: boolean };
+type Extras = { layers?: Layer[]; darken?: boolean };
 
-/** Grow a detected plate box so a moving plate stays covered between samples. */
-function padBox(box: BlurBox, padX = 0.25, padY = 0.35) {
-  const x = clamp01(box.x - box.w * padX);
-  const y = clamp01(box.y - box.h * padY);
-  return { x, y, w: Math.min(1 - x, box.w * (1 + padX * 2)), h: Math.min(1 - y, box.h * (1 + padY * 2)) };
-}
+/** Text and logo images drawn in the browser, keyed caption:<clip id>, intro and cta. */
+export type Overlays = Record<string, Buffer>;
 
-/** Blur plate regions on the source frames, before any speed change, timed to when each box was seen. */
-function blurGraph(boxes: BlurBox[], start: number) {
-  if (!boxes.length) return { graph: "", label: "[0:v]" };
-  const times = [...new Set(boxes.flatMap((box) => box.t === null ? [] : [box.t]))].sort((a, b) => a - b);
-  const window = (t: number | null) => {
-    if (t === null) return null;
-    const index = times.indexOf(t);
-    const from = index === 0 ? 0 : Math.max(0, (times[index - 1] + t) / 2 - start - 0.08);
-    const to = index === times.length - 1 ? 3600 : (t + times[index + 1]) / 2 - start + 0.08;
-    return [from, to];
-  };
-  const parts = [`[0:v]split=${boxes.length + 1}[blur0]${boxes.map((_, index) => `[bs${index}]`).join("")}`];
-  boxes.forEach((box, index) => {
-    const { x, y, w, h } = padBox(box);
-    const span = window(box.t);
-    const enable = span ? `:enable='between(t,${span[0].toFixed(3)},${span[1].toFixed(3)})'` : "";
-    parts.push(`[bs${index}]crop=w='2*trunc(iw*${w.toFixed(4)}/2)':h='2*trunc(ih*${h.toFixed(4)}/2)':x='2*trunc(iw*${x.toFixed(4)}/2)':y='2*trunc(ih*${y.toFixed(4)}/2)',` +
-      `boxblur=luma_radius='min(w,h)/3':luma_power=3:chroma_radius='min(cw,ch)/3':chroma_power=3[bb${index}]`);
-    parts.push(`[blur${index}][bb${index}]overlay=x='2*trunc(main_w*${x.toFixed(4)}/2)':y='2*trunc(main_h*${y.toFixed(4)}/2)'${enable}[blur${index + 1}]`);
-  });
-  return { graph: parts.join(";") + ";", label: `[blur${boxes.length}]` };
-}
-
-async function blurImage(source: Buffer, boxes: BlurBox[]) {
-  const { data, info } = await sharp(source).rotate().toBuffer({ resolveWithObject: true });
-  if (!boxes.length) return data;
-  const composites = await Promise.all(boxes.map(async (box) => {
-    const { x, y, w, h } = padBox(box, 0.12, 0.2);
-    const left = Math.min(info.width - 1, Math.round(x * info.width));
-    const top = Math.min(info.height - 1, Math.round(y * info.height));
-    const width = Math.max(1, Math.min(info.width - left, Math.round(w * info.width)));
-    const height = Math.max(1, Math.min(info.height - top, Math.round(h * info.height)));
-    const region = await sharp(data).extract({ left, top, width, height })
-      .blur(Math.max(4, Math.min(width, height) / 4)).toBuffer();
-    return { input: region, left, top };
-  }));
-  return sharp(data).composite(composites).toBuffer();
-}
+/** Quick RGB split with a light hit, used for glitch cuts and the logo reveal. */
+const GLITCH = "rgbashift=rh=-14:bh=14:enable='lt(t,0.1)',rgbashift=rh=8:bv=-6:enable='between(t,0.1,0.2)',eq=brightness=0.22:enable='lt(t,0.05)'";
 
 function speedFilter(clip: RenderClip, input: string) {
   const L = clip.length;
@@ -77,13 +39,13 @@ function speedFilter(clip: RenderClip, input: string) {
   }
 }
 
-async function normalizeClip(binary: string, clip: RenderClip, source: Buffer, folder: string, index: number) {
+async function normalizeClip(binary: string, clip: RenderClip, source: Buffer, folder: string, index: number, extras: Extras = {}) {
   const input = join(folder, `asset-${index}`);
   const dest = join(folder, `clip-${index}.mp4`);
   const frames = Math.ceil(clip.length * fps);
   let sourceArgs: string[];
   if (clip.kind === "image") {
-    await sharp(await blurImage(source, clip.blur)).resize(width, height, { fit: "cover" }).png().toFile(input);
+    await sharp(source).rotate().resize(width, height, { fit: "cover" }).png().toFile(input);
     sourceArgs = clip.motion && !clip.punch ? ["-i", input] : ["-loop", "1", "-framerate", String(fps), "-i", input];
   } else {
     const format = videoSourceFormat(source);
@@ -92,9 +54,8 @@ async function normalizeClip(binary: string, clip: RenderClip, source: Buffer, f
     // A little extra source so rounding never leaves the clip short.
     sourceArgs = ["-ss", String(clip.start), "-t", String(clip.length * rate + 0.2), "-f", format, "-i", input];
   }
-  const blur = clip.kind === "video" ? blurGraph(clip.blur, clip.start) : { graph: "", label: "[0:v]" };
   const filters = [
-    clip.kind === "video" ? blur.graph + speedFilter(clip, blur.label) : "[0:v]null",
+    clip.kind === "video" ? speedFilter(clip, "[0:v]") : "[0:v]null",
     `fps=${fps}`,
     `scale=${width}:${height}:force_original_aspect_ratio=increase`,
     `crop=${width}:${height}`, "setsar=1",
@@ -110,9 +71,25 @@ async function normalizeClip(binary: string, clip: RenderClip, source: Buffer, f
   if (clip.transition === "fade") filters.push(`fade=t=in:d=${Math.min(0.25, clip.length / 2)}`);
   if (clip.transition === "flash") filters.push(`fade=t=in:color=white:d=${Math.min(0.18, clip.length / 2)}`);
   if (clip.transition === "whip") filters.push(`gblur=sigma=30:sigmaV=0.01:enable='lt(t,${Math.min(0.15, clip.length / 2)})'`);
+  if (clip.transition === "glitch") filters.push(GLITCH);
+  if (extras.darken) filters.push("eq=brightness=-0.2:saturation=0.8", "vignette=PI/3.5");
+  // Layers go on top: each fades in with a small rise, and the logo gets an RGB-split reveal.
+  const layers = extras.layers ?? [];
+  const layerArgs: string[] = [];
+  let graph = `${filters.join(",")}[base0]`;
+  for (const [number, layer] of layers.entries()) {
+    const file = join(folder, `layer-${index}-${number}.png`);
+    await writeFile(file, layer.png);
+    layerArgs.push("-loop", "1", "-i", file);
+    const at = layer.at ?? 0;
+    const glitch = layer.glitch ? `,rgbashift=rh=-18:bh=18:enable='between(t,${at},${at + 0.15})+between(t,${at + 0.3},${at + 0.36})'` : "";
+    graph += `;[${number + 1}:v]format=rgba${glitch},fade=t=in:st=${at}:d=0.15:alpha=1[layer${number}]` +
+      `;[base${number}][layer${number}]overlay=x=(W-w)/2:y='H*${layer.y.toFixed(3)}-24*max(0,1-(t-${at})/0.25)'[base${number + 1}]`;
+  }
+  graph += `;[base${layers.length}]null[v]`;
   await execFfmpeg(binary, [
     "-hide_banner", "-loglevel", "error", "-filter_threads", "1",
-    ...sourceArgs, "-filter_complex", `${filters.join(",")}[v]`, "-map", "[v]", "-an", "-t", String(clip.length),
+    ...sourceArgs, ...layerArgs, "-filter_complex", graph, "-map", "[v]", "-an", "-t", String(clip.length),
     "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-r", String(fps),
     "-y", dest,
   ], { timeout: 90_000 });
@@ -138,12 +115,67 @@ function clipProblem(error: unknown, clip: Pick<Clip, "kind" | "name">, index: n
   return `${label} couldn't be processed (${detail || "unknown error"}). Fix: remove it from the timeline or add it again.`;
 }
 
-export async function renderVideo(project: Project, load: (asset: string) => Promise<Buffer>) {
+/** The QTM logo with a purple glow, as a transparent PNG. */
+async function glowingLogo(maxWidth: number) {
+  const logo = await sharp(join(process.cwd(), "public", "qtm-logo.png"))
+    .resize({ width: maxWidth, height: Math.round(maxWidth * 0.6), fit: "inside" }).png().toBuffer();
+  const { width: w = maxWidth, height: h = 200 } = await sharp(logo).metadata();
+  const glow = await sharp(logo).tint("#8b5cf6").blur(14).png().toBuffer();
+  const pad = 40;
+  return sharp({ create: { width: w + pad * 2, height: h + pad * 2, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+    .composite([{ input: glow, left: pad, top: pad }, { input: glow, left: pad, top: pad, blend: "screen" }, { input: logo, left: pad, top: pad }])
+    .png().toBuffer();
+}
+
+/** A dark title shot: the hero after shot dimmed behind the layers, or a plain dark frame when there is none. */
+async function titleShot(binary: string, project: Project, folder: string, index: number, seconds: number, layers: Layer[],
+  load: (asset: string) => Promise<Buffer>) {
+  const hero = heroClip(project);
+  const still: RenderClip = {
+    kind: "image", start: 0, length: seconds, motion: false, brightness: 0, transition: "cut", speed: "normal", punch: false, grade: false,
+  };
+  if (!hero) {
+    const dark = await sharp({ create: { width, height, channels: 3, background: "#08090b" } }).png().toBuffer();
+    return normalizeClip(binary, still, dark, folder, index, { layers });
+  }
+  const source = await load(hero.asset);
+  const background: RenderClip = hero.kind === "video"
+    ? { ...still, kind: "video", start: hero.start }
+    : { ...still, motion: true };
+  return normalizeClip(binary, background, source, folder, index, { layers, darken: true });
+}
+
+/**
+ * The part of a shot sent to fal.ai for neon streaks: at the shot's speed and framing, and at
+ * least 3 seconds long because the model rejects anything shorter.
+ */
+export async function renderNeonSource(clip: Clip, source: Buffer) {
+  const folder = await mkdtemp(join(tmpdir(), "qtm-neon-"));
+  try {
+    const binary = await videoEncoder();
+    const file = await normalizeClip(binary, {
+      ...clip, start: neonStart(clip), length: neonSeconds(clip), transition: "cut", brightness: 0, grade: false, motion: clip.kind === "image" || clip.motion,
+    }, source, folder, 0);
+    return await readFile(file);
+  } finally {
+    await rm(folder, { force: true, recursive: true });
+  }
+}
+
+export async function renderVideo(project: Project, load: (asset: string) => Promise<Buffer>, overlays: Overlays = {}) {
   const folder = await mkdtemp(join(tmpdir(), "qtm-reel-"));
   const effects = project.effects;
   try {
     const binary = await videoEncoder();
     const clips: string[] = [];
+    if (effects.intro) try {
+      const layers: Layer[] = [{ png: await glowingLogo(520), y: 0.2, glitch: true }];
+      if (overlays.intro) layers.push({ png: overlays.intro, y: 0.43, at: 0.5 });
+      clips.push(await titleShot(binary, project, folder, clips.length, INTRO_SECONDS, layers, load));
+    } catch (error) {
+      console.error("QTM intro failed", error);
+      throw new Error("The logo intro couldn't be made. Fix: turn off Logo intro under Reel style and export again.");
+    }
     for (const [index, clip] of project.clips.entries()) {
       let source: Buffer;
       try {
@@ -153,29 +185,37 @@ export async function renderVideo(project: Project, load: (asset: string) => Pro
       }
       const enhance = canEnhance(project, clip);
       let transition = clip.transition;
-      if ((transition === "flash" && !effects.flash) || (transition === "whip" && !effects.whip)) transition = "cut";
+      if ((transition === "flash" && !effects.flash) || (transition === "whip" && !effects.whip) || (transition === "glitch" && !effects.glitch)) transition = "cut";
       const speed = (clip.speed === "slow" && !effects.slowMo) || ((clip.speed === "fast" || clip.speed === "ramp") && !effects.speedRamp)
         ? "normal" : clip.speed;
+      const caption = effects.captions && clip.caption ? overlays[`caption:${clip.id}`] : undefined;
       try {
         clips.push(await normalizeClip(binary, {
           ...clip, transition, speed: clip.kind === "image" ? "normal" : speed,
           punch: clip.punch && effects.punchIn,
           brightness: enhance ? clip.brightness : 0,
           grade: enhance && effects.grade,
-        }, source, folder, index));
+        }, source, folder, clips.length, caption ? { layers: [{ png: caption, y: 0.66 }] } : {}));
       } catch (error) {
         console.error("QTM clip render failed", index, error);
         throw new Error(clipProblem(error, clip, index));
       }
     }
-    if (project.logo) try {
+    if (project.logo && effects.outro) try {
+      const layers: Layer[] = [{ png: await glowingLogo(520), y: 0.26 }];
+      if (overlays.cta) layers.push({ png: overlays.cta, y: 0.5, at: 0.35 });
+      clips.push(await titleShot(binary, project, folder, clips.length, LOGO_SECONDS, layers, load));
+    } catch (error) {
+      console.error("QTM ending failed", error);
+      throw new Error("The book-now ending couldn't be made. Fix: turn off Book now ending under Reel style and export again.");
+    } else if (project.logo) try {
       const logo = await sharp(join(process.cwd(), "public", "qtm-logo.png"))
         .resize({ width: 420, height: 330, fit: "inside" }).png().toBuffer();
       const outCard = await sharp({ create: { width, height, channels: 3, background: "#08090b" } })
         .composite([{ input: logo, gravity: "centre" }]).png().toBuffer();
       clips.push(await normalizeClip(binary, {
         kind: "image", start: 0, length: LOGO_SECONDS, motion: false, brightness: 0,
-        transition: "cut", speed: "normal", punch: false, grade: false, blur: [],
+        transition: "cut", speed: "normal", punch: false, grade: false,
       }, outCard, folder, clips.length));
     } catch (error) {
       console.error("QTM end card failed", error);

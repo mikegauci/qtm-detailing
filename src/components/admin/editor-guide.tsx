@@ -8,7 +8,7 @@ type Step = { target: string; title: string; body: string; missing?: string };
 const STEPS: Step[] = [
   {
     target: "media", title: "1. Add your media",
-    body: "Tap Phone files or Google Drive and pick about 12 photos and clips from the job: before, during and after. Big phone videos are compressed automatically.",
+    body: "Tap Phone files or Google Drive and pick about 12 photos and clips from the job: before, during and after. Big phone videos are compressed automatically. Or skip this and use a Drive folder in step 3.",
   },
   {
     target: "timeline", title: "2. Your timeline",
@@ -17,19 +17,24 @@ const STEPS: Step[] = [
   },
   {
     target: "create", title: "3. Describe your reel",
-    body: "Type what you want, or tap one of the example prompts (Shuffle shows more), then tap Create AI reel. To skip adding media, tap Pick a Drive folder or name the folder in your prompt, and the AI picks the best files. The AI picks the order, cuts, captions and effects and exports the video. Every reel stays under $3.",
+    body: "Type what you want, or tap one of the example prompts (Shuffle shows more). Pick a length (Auto, 15, 30, 45 or 60 seconds, logo included), then tap Create AI reel. The AI picks the order, cuts, captions and effects and exports the video. Every reel stays under $3.",
   },
   {
-    target: "create", title: "4. Ask for changes",
-    body: "Once a reel is made, type changes like “make it shorter” or “add neon to the last shot” and tap Apply changes. You get a new version straight away.",
+    target: "drive-folder", title: "4. Or use a Drive folder",
+    body: "Tap Use a Drive folder right under the prompt, open the job folder and tap Use this folder. It shows in the prompt box; tap its X to remove it. The AI picks the best 15 files and makes the reel. You can also just name the folder in your prompt, like “use the Golf GTI folder”.",
+    missing: "Connect Google Drive to use a folder. Once a folder is picked, it shows as a chip in the prompt box.",
   },
   {
-    target: "export", title: "5. Export and share",
+    target: "create", title: "5. Ask for changes",
+    body: "Once a reel is on the timeline, type changes like “make it shorter” or “add neon to the last shot” and tap Apply changes. A length button resizes it; Auto keeps its length. You get a new version straight away. With an empty timeline, the box makes a new reel instead.",
+  },
+  {
+    target: "export", title: "6. Export and share",
     body: "Download the MP4, share it to Instagram or save it to Drive. Export again after reordering or removing cards yourself.",
   },
   {
-    target: "versions", title: "6. Compare versions",
-    body: "Every export is saved as a version. Watch any of them, compare two side by side, or restore an older one.",
+    target: "versions", title: "7. Compare versions",
+    body: "Every export is saved as a version. Watch any of them, compare two side by side, or restore an older one. The bin deletes one version and Delete all clears the list; deleted videos can't be brought back.",
     missing: "Versions appear here after your first reel.",
   },
 ];

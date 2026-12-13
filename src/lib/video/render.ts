@@ -42,11 +42,10 @@ function speedFilter(clip: RenderClip, input: string) {
 async function normalizeClip(binary: string, clip: RenderClip, source: Buffer, folder: string, index: number, extras: Extras = {}) {
   const input = join(folder, `asset-${index}`);
   const dest = join(folder, `clip-${index}.mp4`);
-  const frames = Math.ceil(clip.length * fps);
   let sourceArgs: string[];
   if (clip.kind === "image") {
     await sharp(source).rotate().resize(width, height, { fit: "cover" }).png().toFile(input);
-    sourceArgs = clip.motion && !clip.punch ? ["-i", input] : ["-loop", "1", "-framerate", String(fps), "-i", input];
+    sourceArgs = ["-loop", "1", "-framerate", String(fps), "-i", input];
   } else {
     const format = videoSourceFormat(source);
     await writeFile(input, source);
@@ -60,12 +59,7 @@ async function normalizeClip(binary: string, clip: RenderClip, source: Buffer, f
     `scale=${width}:${height}:force_original_aspect_ratio=increase`,
     `crop=${width}:${height}`, "setsar=1",
   ];
-  if (clip.punch) {
-    // Quick push-in over the first ~6 frames, then hold the tighter framing.
-    filters.push(`zoompan=z='min(1.15,1+0.025*in)':d=1:x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':s=${width}x${height}:fps=${fps}`);
-  } else if (clip.kind === "image" && clip.motion) {
-    filters.push(`zoompan=z='min(1.08,1+on*${0.08 / frames})':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=${frames}:s=${width}x${height}:fps=${fps}`);
-  }
+  // No zooms: punch-ins and photo pan/zoom were removed because they didn't look good. Old drafts may still set them.
   if (clip.grade) filters.push(`eq=contrast=1.06:saturation=1.12:brightness=${(0.01 + clip.brightness / 100).toFixed(3)}`, "unsharp=3:3:0.3");
   else if (clip.brightness) filters.push(`eq=brightness=${clip.brightness / 100}`);
   if (clip.transition === "fade") filters.push(`fade=t=in:d=${Math.min(0.25, clip.length / 2)}`);

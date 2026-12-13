@@ -180,7 +180,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
         if (!data?.contentType?.startsWith("image/")) throw new Error("Only photos can be animated, and this clip is a video. Fix: select a photo on the timeline first.");
         const before = await spend(reel);
         if (before.reel + ANIMATION_COST_USD > REEL_BUDGET_USD + 1e-9) {
-          throw new Error(`This reel has used ${formatUsd(before.reel)} of its ${formatUsd(REEL_BUDGET_USD)} AI budget, and animating costs ${formatUsd(ANIMATION_COST_USD)}. Fix: use Gentle photo zoom instead, or start a new reel.`);
+          throw new Error(`This reel has used ${formatUsd(before.reel)} of its ${formatUsd(REEL_BUDGET_USD)} AI budget, and animating costs ${formatUsd(ANIMATION_COST_USD)}. Fix: keep the still photo, or start a new reel.`);
         }
         const ticket = await submitAnimation(user.id, await signed(asset));
         await record(reel, "animate", ANIMATION_COST_USD);

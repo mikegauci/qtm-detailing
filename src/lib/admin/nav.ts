@@ -34,6 +34,7 @@ export const contentNav = [
   { label: "Services", href: "/admin/content/services", icon: Wrench },
   { label: "Pricing", href: "/admin/content/pricing", icon: Euro },
   { label: "Video Editor", href: "/admin/video-editor", icon: Clapperboard },
+  { label: "Image Editor", href: "/admin/image-editor", icon: Images },
   { label: "Gallery", href: "/admin/gallery", icon: Image },
   { label: "Linked Photos", href: "/admin/gallery?view=linked", icon: Images },
   { label: "Testimonials", href: "/admin/content/testimonials", icon: Star },

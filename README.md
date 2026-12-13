@@ -60,3 +60,17 @@ Placeholder content lives in `src/content/`. Edit these files to swap in real se
 npm run build
 npm start
 ```
+
+## Image Editor
+
+Open /admin/image-editor as an admin. Connect Google Drive in Settings and open a vehicle folder. AI selection samples up to 60 eligible photos from the first 200 media files across the folder and two nested levels. Images must be readable by Sharp and at most 50 MB. For larger jobs choose a narrower folder or pick manually.
+
+AI actions send small Drive previews, filenames, subfolder names and job notes to OpenAI using OPENAI_API_KEY and the existing OPENAI_VIDEO_MODEL. Only use approved customer material. These requests incur usage separately from video cost tracking. Check the cover, after labels, claims, plates and faces before publishing. The optional edits are modest tonal adjustments chosen by vision analysis. Drive originals are never overwritten. Preview downloads and device sharing work without Meta credentials.
+
+### Direct publishing
+
+Configure either destination in server environment variables and restart the app. Keep tokens out of client code and rotate them before expiry. All admins can publish to the configured accounts.
+
+- For a [Facebook Page](https://developers.facebook.com/docs/graph-api/reference/page/photos/), set META_PAGE_ID and META_PAGE_ACCESS_TOKEN with Page publishing access (pages_manage_posts and pages_read_engagement).
+- For a linked [Instagram professional account](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-facebook-login/content-publishing/), use Facebook Login. Set META_INSTAGRAM_ID to the numeric Instagram account ID and META_INSTAGRAM_ACCESS_TOKEN to a Facebook user access token with instagram_basic, instagram_content_publish and pages_read_engagement for the linked Page.
+- Apply the existing video_editor_storage migration. A confirmed publish stages preview JPEGs in the private video-editor bucket under the admin's social/ prefix. Meta fetches them through 15-minute signed links. The browser requests cleanup after posting. Interrupted sessions may leave private copies, so periodically remove stale social/ files. Check the destination before retrying an interrupted post.

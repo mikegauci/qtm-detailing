@@ -9,7 +9,7 @@ import {
   LoaderCircle, Play, Share2, Shuffle, Sparkles, Trash2, Undo2, Upload, Video, X,
 } from "lucide-react";
 import {
-  ANIMATION_COST_USD, neonCost, neonProblem, MAX_CLIPS, MAX_FILE_BYTES, MIN_CLIP_SECONDS,
+  ANIMATION_COST_USD, INTRO_SECONDS, neonCost, neonProblem, MAX_CLIPS, MAX_FILE_BYTES, MIN_CLIP_SECONDS,
   REEL_BUDGET_USD, allEffects, canEnhance, clipDefaults, emptyProject, exceedsReelLimit, formatTime, formatUsd,
   projectSchema, setClipDuration, sourceSeconds, totalSeconds,
   type Clip, type CostSummary, type Project, type Removed, type Role, type Suggestion,
@@ -34,9 +34,17 @@ type Gathered = {
   files: { id: string; name: string; mimeType: string; size: number }[];
 };
 type Plan = { project: Project; note: string; removed: Removed[]; animate: string[]; neon: string[]; costs: CostSummary | null };
-type ReelExport = Asset & { suggestions: Suggestion[] };
+type ReelExport = Asset & { suggestions: Suggestion[]; thumbnail?: string | null };
 /** One exported version of the reel, kept so revisions can be compared and restored. */
-type Version = { id: string; n: number; at: number; label: string; asset: string; url: string; signedAt: number; seconds: number; project: Project };
+type Version = {
+  id: string; n: number; at: number; label: string; asset: string; url: string; signedAt: number; seconds: number; project: Project;
+  /** The reel this version belongs to and its name (the Drive folder, like “Alfa Romeo Brera”); numbering restarts for each reel. */
+  reel?: string; title?: string; thumbnail?: string | null;
+};
+/** “Alfa Romeo Brera V2”, or “Reel V2” when the reel has no name yet. */
+function versionName(version: Pick<Version, "n" | "title">) {
+  return `${version.title?.trim() || "Reel"} V${version.n}`;
+}
 const MAX_VERSIONS = 12;
 /** Reel lengths offered under the prompt, in seconds including the logo card; null lets the AI decide. */
 const LENGTHS = [null, 15, 30, 45, 60] as const;
@@ -45,7 +53,7 @@ type Ticket = { id: string; signature: string; costs: CostSummary };
 type JobFile = Asset & { signedAt: number; name: string; kind: Clip["kind"] };
 /** A running AI reel, saved after every step so it can carry on after the phone pauses or reloads the page. */
 type Job = {
-  kind: "create" | "revise"; reel: string; prompt: string; source: DriveSource | null; seconds: number | null;
+  kind: "create" | "revise"; reel: string; name: string; prompt: string; source: DriveSource | null; seconds: number | null;
   stage: "gather" | "plan" | "animate" | "neon" | "render" | "finish";
   gathered?: Gathered; imported?: Record<string, JobFile | null>; summary?: string;
   timeline?: Project; plan?: { note: string; removed: Removed[]; animate: string[]; neon: string[] };
@@ -386,6 +394,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [sharedPreviewVolume, setSharedPreviewVolume] = useState<number | null>(null);
   const [driveLink, setDriveLink] = useState("");
   const [reelId, setReelId] = useState<string>(() => crypto.randomUUID());
+  const [reelName, setReelName] = useState("");
   const [costs, setCosts] = useState<CostSummary | null>(null);
   const [report, setReport] = useState<Report | null>(null);
   const [historySize, setHistorySize] = useState(0);
@@ -457,8 +466,9 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     try { saved = JSON.parse(localStorage.getItem(jobKey) ?? "null"); } catch { saved = null; }
     if (!saved?.stage || !saved.reel) return;
     if (timestamp() - saved.started > 6 * 3600_000) { localStorage.removeItem(jobKey); return; }
-    saveJob(saved);
+    saveJob({ ...saved, name: saved.name ?? "" });
     setReelId(saved.reel);
+    setReelName(saved.name ?? "");
     setNote("Picking up your AI reel where it left off…");
     void runJob();
     // Runs once when the draft has loaded.
@@ -493,12 +503,13 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         }
         if (LENGTHS.includes(data.reelLength)) setReelLength(data.reelLength);
         if (typeof data.reelId === "string" && /^[\da-f-]{36}$/i.test(data.reelId)) setReelId(data.reelId);
+        if (typeof data.reelName === "string") setReelName(data.reelName.slice(0, 80));
         if (Array.isArray(data.versions)) {
           // Signed links expire, so saved versions get fresh ones when they're played.
           setVersions(data.versions.flatMap((item: Version) => {
             const saved = projectSchema.safeParse(item?.project);
             return saved.success && typeof item.asset === "string" && typeof item.label === "string"
-              ? [{ ...item, project: saved.data, signedAt: 0 }] : [];
+              ? [{ ...item, project: saved.data, signedAt: 0, thumbnail: typeof item.thumbnail === "string" && item.thumbnail.startsWith("data:image/") ? item.thumbnail : null }] : [];
           }).slice(0, MAX_VERSIONS));
         }
         if (typeof data.animation?.id === "string" && typeof data.animation.signature === "string" && data.animation.clip) {
@@ -527,14 +538,28 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     return () => { active = false; };
   }, [storageKey]);
 
+  // Versions exported before thumbnails were kept get one, one at a time.
+  const thumbTried = useRef(new Set<string>());
+  const [thumbTick, setThumbTick] = useState(0);
+  useEffect(() => {
+    if (!loaded) return;
+    const missing = versions.find((item) => !item.thumbnail && !thumbTried.current.has(item.id));
+    if (!missing) return;
+    thumbTried.current.add(missing.id);
+    const at = Math.min((missing.project.effects.intro ? INTRO_SECONDS : 0) + 1, Math.max(0, missing.seconds - 0.5));
+    api<{ thumbnail: string | null }>("thumbnail", { asset: missing.asset, at }).then(({ thumbnail }) => {
+      if (thumbnail) setVersions((all) => all.map((item) => item.id === missing.id ? { ...item, thumbnail } : item));
+    }).catch(() => setThumbTick((tick) => tick + 1));
+  }, [loaded, versions, thumbTick]);
+
   useEffect(() => {
     if (!loaded) return;
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ project, previousSongs, animation, sharedPreviewVolume, reelId, versions, reelLength }));
+      localStorage.setItem(storageKey, JSON.stringify({ project, previousSongs, animation, sharedPreviewVolume, reelId, reelName, versions, reelLength }));
     } catch {
       // Editing remains available when this browser disables local storage.
     }
-  }, [loaded, storageKey, project, previousSongs, animation, sharedPreviewVolume, reelId, versions, reelLength]);
+  }, [loaded, storageKey, project, previousSongs, animation, sharedPreviewVolume, reelId, reelName, versions, reelLength]);
 
   useEffect(() => {
     if (!loaded) return;
@@ -838,7 +863,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
 
   async function exportReel(timeline: Project, label: string) {
     setBusy("Rendering your reel… about 1–2 minutes.");
-    await render(timeline, label);
+    await render(timeline, label, reelId, reelName);
     return timeline;
   }
 
@@ -882,14 +907,17 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
 
   async function startJob(kind: Job["kind"], prompt: string, source: DriveSource | null) {
     const reel = kind === "create" ? crypto.randomUUID() : reelId;
+    // A new reel takes the Drive folder's name; Start over and changes keep the current name.
+    const name = (kind === "create" && source?.name) || reelName;
     if (kind === "create") {
       setReelId(reel);
+      setReelName(name);
       setReport(null);
     }
     // With a picked Drive folder, or an empty timeline and a prompt that names a folder, the media comes from Drive.
     const fromDrive = kind === "create" && driveConnected && Boolean(source || (!project.clips.length && prompt));
     saveJob({
-      kind, reel, prompt, source, seconds: reelLength, stage: fromDrive ? "gather" : "plan",
+      kind, reel, name, prompt, source, seconds: reelLength, stage: fromDrive ? "gather" : "plan",
       timeline: fromDrive ? undefined : project, problems: [], tickets: {}, handled: [], started: timestamp(),
     });
     setCommand("");
@@ -935,7 +963,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     if (job.stage === "animate") return animateStep(job);
     if (job.stage === "neon") return neonStep(job);
     if (job.stage === "render") {
-      await render(job.timeline!, job.kind === "create" ? "AI reel" : job.prompt);
+      await render(job.timeline!, job.kind === "create" ? "AI reel" : job.prompt, job.reel, job.name);
       saveJob({ ...job, stage: "finish" });
       return;
     }
@@ -974,7 +1002,9 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       setBusy(job.source ? `Looking through “${job.source.name}” in Drive…` : "Finding the Drive folder you named…");
       const found = await api<Gathered>("drive-gather", { folder: job.source?.id, prompt: job.prompt, reel: job.reel });
       if (found.costs) setCosts(found.costs);
-      job = patchJob((current) => ({ ...current, gathered: found, imported: {} }))!;
+      // A folder found from the prompt names the reel, like a picked one does.
+      job = patchJob((current) => ({ ...current, gathered: found, imported: {}, name: current.source?.name || found.folder.name }))!;
+      setReelName(job.name);
     }
     const found = job.gathered!;
     const name = found.folder.name;
@@ -1150,13 +1180,15 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     return falStep(job, job.timeline!.effects.neon ? job.plan!.neon : [], "neon", "render");
   }
 
-  async function render(timeline: Project, label: string) {
+  async function render(timeline: Project, label: string, reel: string, title: string) {
     const overlays = await makeOverlays(timeline);
     const result = await api<ReelExport>("render", { project: timeline, previous: previousSongs, overlays });
     const now = timestamp();
     setVersions((all) => [{
-      id: crypto.randomUUID(), n: (all[0]?.n ?? 0) + 1, at: now, label, asset: result.asset, url: result.url, signedAt: now,
-      seconds: totalSeconds(timeline), project: timeline,
+      // Numbering is per reel, so a new reel starts again at V1.
+      id: crypto.randomUUID(), n: Math.max(0, ...all.filter((item) => item.reel === reel).map((item) => item.n)) + 1,
+      at: now, label, asset: result.asset, url: result.url, signedAt: now, seconds: totalSeconds(timeline), project: timeline,
+      reel, title, thumbnail: result.thumbnail ?? null,
     }, ...all].slice(0, MAX_VERSIONS));
     setExported(result);
     setLastRendered({ ...result, seconds: totalSeconds(timeline) });
@@ -1200,9 +1232,11 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     if (!version) return;
     const ready = await freshVersion(version);
     change(() => version.project, true);
+    // Exporting after a restore carries on that reel's numbering.
+    if (version.reel && /^[\da-f-]{36}$/i.test(version.reel)) { setReelId(version.reel); setReelName(version.title ?? ""); }
     setExported({ asset: ready.asset, url: ready.url, suggestions: exported?.suggestions ?? suggestions });
     setLastRendered({ asset: ready.asset, url: ready.url, seconds: ready.seconds });
-    setNote(`Restored v${version.n} to the timeline. Undo brings back what you had before.`);
+    setNote(`Restored ${versionName(version)} to the timeline. Undo brings back what you had before.`);
   }
 
   /** Deletes versions and their videos from storage. */
@@ -1215,7 +1249,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     if (compare?.some((id) => ids.includes(id))) setCompare(null);
     if (lastRendered && assets.has(lastRendered.asset)) { setLastRendered(null); setPreviewExport(false); }
     if (exported && assets.has(exported.asset)) { setExported(null); setShareFile(null); setDriveLink(""); }
-    setNote(gone.length > 1 ? `Deleted ${gone.length} versions.` : `Deleted v${gone[0].n}.`);
+    setNote(gone.length > 1 ? `Deleted ${gone.length} versions.` : `Deleted ${versionName(gone[0])}.`);
   }
 
   async function prepareShare() {
@@ -1615,7 +1649,17 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     </section>
 
     {versions.length > 0 && <VersionsPanel disabled={locked} current={lastRendered?.asset ? versions.find((item) => item.asset === lastRendered.asset)?.id ?? null : null}
-      versions={versions.map((item) => ({ id: item.id, n: item.n, at: item.at, label: item.label, url: item.url, seconds: item.seconds, clips: item.project.clips.length }))}
+      versions={versions.map((item) => ({ id: item.id, reel: item.reel ?? "", name: versionName(item), at: item.at, label: item.label, url: item.url,
+        seconds: item.seconds, clips: item.project.clips.length, thumbnail: item.thumbnail ?? null }))}
+      onRename={(id) => {
+        const version = versions.find((item) => item.id === id);
+        if (!version) return;
+        const title = window.prompt("Name this reel (for example the car):", version.title ?? "")?.trim().slice(0, 80);
+        if (title === undefined) return;
+        // Renames every version of that reel, and the reel being edited if it's the same one.
+        setVersions((all) => all.map((item) => (item.reel ?? "") === (version.reel ?? "") ? { ...item, title } : item));
+        if (version.reel === reelId) setReelName(title);
+      }}
       compare={compare} onCloseCompare={() => setCompare(null)}
       onPlay={(id) => void run("Opening version…", () => playVersion(id))}
       onCompare={(id) => void run("Opening versions…", () => compareVersion(id))}

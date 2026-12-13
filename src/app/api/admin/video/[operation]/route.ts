@@ -12,7 +12,7 @@ import {
 } from "@/lib/video/project";
 import { planProject } from "@/lib/video/planning";
 import { suggestMusic } from "@/lib/video/music";
-import { renderNeonSource, renderVideo, type Overlays } from "@/lib/video/render";
+import { renderNeonSource, renderVideo, videoThumbnail, type Overlays } from "@/lib/video/render";
 import { checkAnimation, requireAnimationTicket, submitAnimation, submitNeon } from "@/lib/video/animation";
 import { describeError, describeZodError } from "@/lib/video/errors";
 
@@ -226,13 +226,18 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
           throw new Error("An AI-made clip is on the timeline but isn't an after shot, and before shots must stay original. Fix: remove that clip, or tap Start over to make the reel again.");
         }
         try {
-          const output = await renderVideo(project, read, decodeOverlays(overlays));
-          const exported = await store(output, "video/mp4");
-          return ok({ ...exported, suggestions: suggestMusic(project, previous) });
+          const { video, thumbnail } = await renderVideo(project, read, decodeOverlays(overlays));
+          const exported = await store(video, "video/mp4");
+          return ok({ ...exported, thumbnail, suggestions: suggestMusic(project, previous) });
         } catch (error) {
           console.error("QTM video render failed", error);
           throw error;
         }
+      }
+      case "thumbnail": {
+        // A still for a saved version that was exported before versions kept one.
+        const { asset, at } = z.object({ asset: assetId, at: z.number().min(0).max(120).default(2.6) }).parse(body);
+        return ok({ thumbnail: await videoThumbnail(await read(asset), at) });
       }
       case "delete": {
         // Deletes exported reels (saved versions). Only rendered MP4s in this owner's folder can be removed this way.

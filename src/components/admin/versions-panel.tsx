@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef } from "react";
-import { Columns2, History, Play, RotateCcw, X } from "lucide-react";
+import { Columns2, History, Play, RotateCcw, Trash2, X } from "lucide-react";
 import { formatTime } from "@/lib/video/project";
 
 export type VersionSummary = { id: string; n: number; at: number; label: string; url: string; seconds: number; clips: number };
@@ -43,15 +43,22 @@ function Compare({ left, right, onClose }: { left: VersionSummary; right: Versio
   </div>;
 }
 
-export function VersionsPanel({ versions, current, compare, disabled, onPlay, onCompare, onCloseCompare, onRestore }: {
+export function VersionsPanel({ versions, current, compare, disabled, onPlay, onCompare, onCloseCompare, onRestore, onDelete }: {
   versions: VersionSummary[]; current: string | null; compare: [string, string] | null; disabled: boolean;
   onPlay: (id: string) => void; onCompare: (id: string) => void; onCloseCompare: () => void; onRestore: (id: string) => void;
+  onDelete: (ids: string[]) => void;
 }) {
   const left = compare && versions.find((version) => version.id === compare[0]);
   const right = compare && versions.find((version) => version.id === compare[1]);
   return <section className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.03] p-3 sm:p-4" aria-label="Versions" data-guide="versions">
     <div className="flex items-center gap-2"><History className="size-4 text-violet-300" /><h2 className="font-medium">Versions</h2>
-      <span className="text-xs text-zinc-500">Every export is kept here</span></div>
+      <span className="min-w-0 flex-1 truncate text-xs text-zinc-500">Every export is kept here</span>
+      <button type="button" className={`${button} border-red-400/30 text-red-200 hover:bg-red-500/10`} disabled={disabled}
+        onClick={() => {
+          if (window.confirm(`Delete all ${versions.length} version${versions.length > 1 ? "s" : ""}? The videos are deleted from storage and can't be brought back. Your timeline stays as it is.`)) {
+            onDelete(versions.map((version) => version.id));
+          }
+        }}><Trash2 className="size-4" /> Delete all</button></div>
     {left && right && <Compare left={left} right={right} onClose={onCloseCompare} />}
     <ul className="space-y-2">
       {versions.map((version, index) => {
@@ -59,7 +66,14 @@ export function VersionsPanel({ versions, current, compare, disabled, onPlay, on
         return <li key={version.id} className={`rounded-xl border p-3 ${version.id === current ? "border-violet-400/60 bg-violet-500/10" : "border-white/10 bg-black/15"}`}>
           <div className="flex items-center justify-between gap-2">
             <p className="text-sm"><span className="font-semibold">v{version.n}</span>{latest && <span className="ml-1.5 rounded bg-violet-500/30 px-1.5 text-[11px] text-violet-100">Latest</span>}</p>
-            <p className="shrink-0 text-xs tabular-nums text-zinc-500">{formatTime(version.seconds)} · {version.clips} shots · {clock(version.at)}</p>
+            <div className="flex shrink-0 items-center gap-1">
+              <p className="text-xs tabular-nums text-zinc-500">{formatTime(version.seconds)} · {version.clips} shots · {clock(version.at)}</p>
+              <button type="button" className="grid size-11 place-items-center rounded-lg text-zinc-400 hover:bg-red-500/10 hover:text-red-200 disabled:opacity-40"
+                disabled={disabled} aria-label={`Delete v${version.n}`} title="Delete this version"
+                onClick={() => {
+                  if (window.confirm(`Delete v${version.n}? The video is deleted from storage and can't be brought back.`)) onDelete([version.id]);
+                }}><Trash2 className="size-4" /></button>
+            </div>
           </div>
           <p className="mt-0.5 line-clamp-2 text-sm text-zinc-300">{version.label}</p>
           <div className="mt-2 grid grid-cols-3 gap-2">

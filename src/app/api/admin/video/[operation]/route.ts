@@ -158,9 +158,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
         return ok(await spend(reel));
       }
       case "draft": {
-        const { project, selected, command, frames, reel, brief } = projectBody.extend({
+        const { project, selected, command, frames, reel, brief, targetSeconds } = projectBody.extend({
           reel: assetId,
           brief: z.string().trim().max(600).optional(),
+          targetSeconds: z.number().int().min(10).max(60).optional(),
           selected: assetId.nullable(), command: z.string().trim().min(1).max(400).optional(),
           frames: z.array(z.object({
             id: assetId,
@@ -169,7 +170,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
           })).max(48).optional(),
         }).parse(body);
         if (!project.clips.length) throw new Error("The timeline is empty. Fix: add photos or clips before using AI.");
-        const plan = await planProject(project, selected, command, frames, brief || undefined);
+        const plan = await planProject(project, selected, command, frames, brief || undefined, targetSeconds);
         await record(reel, "plan", plan.cost);
         return ok({ ...plan, costs: await spend(reel).catch(() => null) });
       }
@@ -232,6 +233,17 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
           console.error("QTM video render failed", error);
           throw error;
         }
+      }
+      case "delete": {
+        // Deletes exported reels (saved versions). Only rendered MP4s in this owner's folder can be removed this way.
+        const { assets } = z.object({ assets: z.array(assetId).min(1).max(30) }).parse(body);
+        const infos = await Promise.all(assets.map((asset) => bucket.info(path(asset)).then(({ data }) => ({ asset, type: data?.contentType }))));
+        const removable = infos.filter((item) => item.type === "video/mp4" || item.type === undefined).map((item) => path(item.asset));
+        if (removable.length) {
+          const { error } = await bucket.remove(removable);
+          if (error) throw new Error(`The version couldn't be deleted from storage (${error.message}). Fix: check your connection and try again.`);
+        }
+        return ok({ deleted: removable.length });
       }
       case "drive-save": {
         const { asset } = assetBody.parse(body);

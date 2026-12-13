@@ -5,7 +5,7 @@ import Link from "next/link";
 import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, arrayMove, horizontalListSortingStrategy, sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import {
-  ArrowLeft, ArrowRight, CircleCheck, Clapperboard, Download, FolderOpen, GripHorizontal, ImageIcon, ImagePlus,
+  ArrowLeft, ArrowRight, Check, ChevronRight, CircleCheck, Clapperboard, Download, FolderOpen, GripHorizontal, ImageIcon, ImagePlus,
   LoaderCircle, Play, Share2, Shuffle, Sparkles, Trash2, Undo2, Upload, Video, X,
 } from "lucide-react";
 import {
@@ -27,6 +27,7 @@ const panel = "min-w-0 rounded-xl border border-white/10 bg-[#15151b]";
 type Asset = { asset: string; url: string };
 type DriveFile = { id: string; name: string; mimeType: string; size?: string };
 type DrivePage = { files: DriveFile[]; nextPageToken?: string };
+type FolderPicker = { trail: DriveFile[]; folders: DriveFile[]; files: number; next?: string };
 type DriveSource = { id: string; name: string };
 type Gathered = {
   folder: DriveSource; total: number; tooLarge: number; limit: number; costs: CostSummary | null;
@@ -37,6 +38,8 @@ type ReelExport = Asset & { suggestions: Suggestion[] };
 /** One exported version of the reel, kept so revisions can be compared and restored. */
 type Version = { id: string; n: number; at: number; label: string; asset: string; url: string; signedAt: number; seconds: number; project: Project };
 const MAX_VERSIONS = 12;
+/** Reel lengths offered under the prompt, in seconds including the logo card; null lets the AI decide. */
+const LENGTHS = [null, 15, 30, 45, 60] as const;
 const URL_LIFETIME_MS = 50 * 60_000;
 type Ticket = { id: string; signature: string; costs: CostSummary };
 type Animation = { id: string; signature: string; clip: Clip };
@@ -362,6 +365,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [folderTrail, setFolderTrail] = useState<DriveFile[]>([]);
   // A Drive folder to make the next reel from; the AI picks the best files in it.
   const [driveSource, setDriveSource] = useState<DriveSource | null>(null);
+  const [folderPicker, setFolderPicker] = useState<FolderPicker | null>(null);
   const [animation, setAnimation] = useState<Animation | null>(null);
   const [previewExport, setPreviewExport] = useState(false);
   const [sharedPreviewVolume, setSharedPreviewVolume] = useState<number | null>(null);
@@ -372,6 +376,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [historySize, setHistorySize] = useState(0);
   const [creatingReel, setCreatingReel] = useState(false);
   const [versions, setVersions] = useState<Version[]>([]);
+  const [reelLength, setReelLength] = useState<number | null>(null);
   const [compare, setCompare] = useState<[string, string] | null>(null);
   const [progress, setProgress] = useState<{ fraction: number; remaining: number | null } | null>(null);
   // Shown until the owner turns it off; the choice is remembered on this device.
@@ -431,6 +436,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         if (Array.isArray(data.previousSongs)) {
           setPreviousSongs(data.previousSongs.filter((title: unknown) => typeof title === "string" && title.length <= 120).slice(0, 4));
         }
+        if (LENGTHS.includes(data.reelLength)) setReelLength(data.reelLength);
         if (typeof data.reelId === "string" && /^[\da-f-]{36}$/i.test(data.reelId)) setReelId(data.reelId);
         if (Array.isArray(data.versions)) {
           // Signed links expire, so saved versions get fresh ones when they're played.
@@ -469,11 +475,11 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   useEffect(() => {
     if (!loaded) return;
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ project, previousSongs, animation, sharedPreviewVolume, reelId, versions }));
+      localStorage.setItem(storageKey, JSON.stringify({ project, previousSongs, animation, sharedPreviewVolume, reelId, versions, reelLength }));
     } catch {
       // Editing remains available when this browser disables local storage.
     }
-  }, [loaded, storageKey, project, previousSongs, animation, sharedPreviewVolume, reelId, versions]);
+  }, [loaded, storageKey, project, previousSongs, animation, sharedPreviewVolume, reelId, versions, reelLength]);
 
   useEffect(() => {
     if (!loaded) return;
@@ -812,6 +818,18 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setDrive((current) => page && current ? { ...result, files: [...current.files, ...result.files] } : result);
   }
 
+  /** The folder picker by the prompt: lists folders so a job folder can be chosen without scrolling up. */
+  async function openFolder(trail: DriveFile[], more?: FolderPicker) {
+    const result = await api<DrivePage>("drive-list", { folder: trail.at(-1)?.id, page: more?.next });
+    const folders = result.files.filter((file) => file.mimeType.endsWith(".folder"));
+    setFolderPicker({
+      trail,
+      folders: [...(more?.folders ?? []), ...folders],
+      files: (more?.files ?? 0) + result.files.length - folders.length,
+      next: result.nextPageToken,
+    });
+  }
+
   async function applyAiEdit(text?: string, reel = reelId, brief?: string, from = project, media = urls) {
     // The AI decides every effect from the prompt, so all of them are available to it. Before shots still stay original.
     const base: Project = { ...from, effects: allEffects, enhanceAfter: true };
@@ -819,7 +837,9 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setBusy("Looking through your media…");
     const frames = await sampleProject(base, media);
     setBusy(text ? "Applying your changes…" : "Planning your reel…");
-    const result = await api<Plan>("draft", { project: base, selected: null, command: text, frames, reel, brief: brief || undefined });
+    const result = await api<Plan>("draft", {
+      project: base, selected: null, command: text, frames, reel, brief: brief || undefined, targetSeconds: reelLength ?? undefined,
+    });
     change(() => result.project, true);
     if (result.costs) setCosts(result.costs);
     setDrive(null);
@@ -1000,6 +1020,19 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setNote(`Restored v${version.n} to the timeline. Undo brings back what you had before.`);
   }
 
+  /** Deletes versions and their videos from storage. */
+  async function deleteVersions(ids: string[]) {
+    const gone = versions.filter((item) => ids.includes(item.id));
+    if (!gone.length) return;
+    await api("delete", { assets: gone.map((item) => item.asset) });
+    const assets = new Set(gone.map((item) => item.asset));
+    setVersions((all) => all.filter((item) => !ids.includes(item.id)));
+    if (compare?.some((id) => ids.includes(id))) setCompare(null);
+    if (lastRendered && assets.has(lastRendered.asset)) { setLastRendered(null); setPreviewExport(false); }
+    if (exported && assets.has(exported.asset)) { setExported(null); setShareFile(null); setDriveLink(""); }
+    setNote(gone.length > 1 ? `Deleted ${gone.length} versions.` : `Deleted v${gone[0].n}.`);
+  }
+
   async function prepareShare() {
     if (!exported) return;
     const response = await fetch(exported.url);
@@ -1014,7 +1047,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
 
   const locked = !loaded || Boolean(busy || animation);
   const canDock = Boolean(lastRendered && previewScrolledPast);
-  const hasReel = versions.length > 0;
+  // Changing a reel needs one on the timeline; with an empty timeline, or a Drive folder picked, the box makes a new reel.
+  const editing = versions.length > 0 && project.clips.length > 0 && !driveSource;
   // The floating preview would cover the side-by-side comparison.
   const docked = canDock && !dockDismissed && !compare;
   const showingExport = Boolean(lastRendered && previewExport && !docked);
@@ -1232,54 +1266,98 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         </section>
 
         <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Create with AI" data-guide="create">
-          <div className="flex items-center gap-2"><Sparkles className="size-4 text-violet-300" /><h2 className="font-medium">{hasReel ? "Change your reel" : "Describe your reel"}</h2></div>
-          <textarea className={input + " min-h-28 resize-y py-2"} aria-label="Prompt" maxLength={600} value={command} disabled={locked}
+          <div className="flex items-center gap-2"><Sparkles className="size-4 text-violet-300" /><h2 className="font-medium">{editing ? "Change your reel" : "Describe your reel"}</h2></div>
+          {driveSource && !editing ? <div className="rounded-lg border border-white/15 bg-black/25 focus-within:border-violet-400/60">
+            <div className="flex items-center gap-1 px-2 pt-2">
+              <span className="inline-flex min-h-9 min-w-0 items-center gap-1.5 rounded-full border border-sky-400/40 bg-sky-500/15 pr-1 pl-2.5 text-sm text-sky-100" aria-label="Selected Drive folder">
+                <FolderOpen className="size-4 shrink-0 text-sky-300" /><span className="truncate">Drive: <strong>{driveSource.name}</strong></span>
+                <button type="button" className="grid size-8 shrink-0 place-items-center rounded-full hover:bg-white/10 disabled:opacity-40" disabled={locked}
+                  aria-label="Don't use this Drive folder" onClick={() => setDriveSource(null)}><X className="size-4" /></button>
+              </span>
+            </div>
+            <p className="px-3 pt-1 text-xs text-zinc-400">The AI picks the best {project.clips.length ? "files, up to 15, and replaces the timeline (Undo brings it back)" : "files, up to 15"}.</p>
+            <textarea className="min-h-24 w-full resize-y bg-transparent px-3 py-2 text-base text-white outline-none placeholder:text-zinc-500" aria-label="Prompt" maxLength={600} value={command} disabled={locked}
+              onChange={(event) => setCommand(event.target.value)} placeholder="Describe the reel you want (optional), or tap an example below" />
+          </div>
+          : <textarea className={input + " min-h-28 resize-y py-2"} aria-label="Prompt" maxLength={600} value={command} disabled={locked}
             onChange={(event) => setCommand(event.target.value)}
-            placeholder={hasReel ? "Describe what to change, or tap an example below" : "Describe the reel you want, or tap an example below"} />
+            placeholder={editing ? "Describe what to change, or tap an example below" : "Describe the reel you want, or tap an example below"} />}
+          {driveConnected && !driveSource && <div className="space-y-2 rounded-xl border border-sky-400/20 bg-sky-500/5 p-2.5" aria-label="Media from Google Drive" data-guide="drive-folder">
+            {!folderPicker
+              ? <>
+                <button type="button" className={`${button} w-full`} disabled={locked}
+                  onClick={() => void run("Opening Drive…", () => openFolder([]))}><FolderOpen className="size-4 text-sky-300" /> {editing ? "New reel from a Drive folder" : "Use a Drive folder"}</button>
+                <p className="text-xs text-zinc-400">{editing
+                  ? "Pick a job folder and the AI makes a fresh reel from its best files (Undo brings this one back)."
+                  : project.clips.length ? "Or pick a job folder and the AI chooses the best files from it." : "Pick a job folder, or name it in your prompt like “use the Golf GTI folder”."}</p>
+              </>
+              : <div className="space-y-2">
+                <div className="flex items-center gap-1">
+                  <button type="button" className={button} disabled={locked} aria-label={folderPicker.trail.length ? "Back" : "Close"}
+                    onClick={() => folderPicker.trail.length ? void run("Opening Drive…", () => openFolder(folderPicker.trail.slice(0, -1))) : setFolderPicker(null)}>
+                    {folderPicker.trail.length ? <ArrowLeft className="size-4" /> : <X className="size-4" />}</button>
+                  <p className="min-w-0 flex-1 truncate px-1 text-sm font-medium">{folderPicker.trail.at(-1)?.name.trim() ?? "Google Drive"}</p>
+                </div>
+                {folderPicker.trail.length > 0 && <button type="button" disabled={locked}
+                  className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-sky-600 px-3 text-sm font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+                  onClick={() => {
+                    const folder = folderPicker.trail.at(-1)!;
+                    setDriveSource({ id: folder.id, name: folder.name.trim() });
+                    setFolderPicker(null);
+                  }}><Check className="size-4" /> Use this folder{folderPicker.files ? ` (${folderPicker.files}${folderPicker.next ? "+" : ""} files)` : ""}</button>}
+                {folderPicker.folders.length
+                  ? <ul className="max-h-72 space-y-1 overflow-y-auto">
+                    {folderPicker.folders.map((folder) => <li key={folder.id}>
+                      <button type="button" disabled={locked} className="flex min-h-11 w-full items-center gap-2 rounded-lg px-2 text-left text-sm hover:bg-white/10 disabled:opacity-40"
+                        onClick={() => void run("Opening Drive…", () => openFolder([...folderPicker.trail, folder]))}>
+                        <FolderOpen className="size-4 shrink-0 text-sky-300" /><span className="min-w-0 flex-1 truncate">{folder.name.trim()}</span><ChevronRight className="size-4 shrink-0 text-zinc-500" />
+                      </button>
+                    </li>)}
+                  </ul>
+                  : !folderPicker.trail.length && <p className="text-xs text-zinc-400">No folders found in Drive.</p>}
+                {folderPicker.next && <button type="button" className={`${button} w-full`} disabled={locked}
+                  onClick={() => void run("Opening Drive…", () => openFolder(folderPicker.trail, folderPicker))}>Show more</button>}
+              </div>}
+          </div>}
           <div className="space-y-2" aria-label="Example prompts">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-medium tracking-wide text-zinc-400 uppercase">{hasReel ? "Try a change" : "Try one of these"}</p>
+              <p className="text-xs font-medium tracking-wide text-zinc-400 uppercase">{editing ? "Try a change" : "Try one of these"}</p>
               <button type="button" disabled={locked} aria-label="Show other example prompts"
                 className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3 text-sm text-violet-200 hover:bg-white/5 hover:text-white disabled:opacity-40"
                 onClick={() => setShownExamples(() => {
-                  const pool = hasReel ? CHANGE_EXAMPLES : EXAMPLES;
+                  const pool = editing ? CHANGE_EXAMPLES : EXAMPLES;
                   const showing = new Set(shownExamples.map((index) => index % pool.length));
                   const fresh = [...pool.keys()].filter((index) => !showing.has(index)).sort(() => Math.random() - 0.5);
                   return fresh.slice(0, 3);
                 })}><Shuffle className="size-4" /> Shuffle</button>
             </div>
             {shownExamples.map((index) => {
-              const pool = hasReel ? CHANGE_EXAMPLES : EXAMPLES;
+              const pool = editing ? CHANGE_EXAMPLES : EXAMPLES;
               const example = pool[index % pool.length];
               return <button key={example} type="button" disabled={locked}
                 className={`block w-full rounded-xl border px-3 py-2.5 text-left text-sm leading-snug transition disabled:opacity-40 ${command === example ? "border-violet-400 bg-violet-500/20 text-white" : "border-white/10 bg-white/5 text-zinc-200 hover:bg-white/10"}`}
                 onClick={() => setCommand(example)}>{example}</button>;
             })}
           </div>
-          {driveConnected && !hasReel && <div className="space-y-1.5 rounded-xl border border-white/10 bg-white/5 p-2.5" aria-label="Media from Google Drive">
-            {driveSource
-              ? <div className="flex items-center gap-2 text-sm">
-                <FolderOpen className="size-4 shrink-0 text-sky-300" />
-                <span className="min-w-0 flex-1 truncate">From Drive: <strong>{driveSource.name}</strong></span>
-                <button type="button" className={button} disabled={locked} aria-label="Don't use this Drive folder" onClick={() => setDriveSource(null)}><X className="size-4" /></button>
-              </div>
-              : <button type="button" className={`${button} w-full`} disabled={locked}
-                onClick={() => void run("Opening Drive…", async () => {
-                  await browse([]);
-                  requestAnimationFrame(() => drivePanel.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
-                })}><FolderOpen className="size-4" /> Pick a Drive folder</button>}
-            <p className="text-xs text-zinc-400">{driveSource
-              ? `The AI picks the best ${project.clips.length ? "files and replaces the timeline (Undo brings it back)" : "files"}, up to 15.`
-              : project.clips.length ? "Or pick a Drive folder and the AI chooses the best files from it." : "Or name the folder in your prompt, like “use the Golf GTI folder” or “my newest Drive folder”."}</p>
-          </div>}
+          <div className="space-y-1.5" role="radiogroup" aria-label="Reel length">
+            <p className="text-xs font-medium tracking-wide text-zinc-400 uppercase">Length</p>
+            <div className="grid grid-cols-5 gap-1.5">
+              {LENGTHS.map((seconds) => <button key={seconds ?? "auto"} type="button" role="radio" aria-checked={reelLength === seconds} disabled={locked}
+                className={`min-h-11 rounded-lg border text-sm font-medium transition disabled:opacity-40 ${reelLength === seconds ? "border-violet-400 bg-violet-500/25 text-white" : "border-white/15 bg-white/5 text-zinc-300 hover:bg-white/10"}`}
+                onClick={() => setReelLength(seconds)}>{seconds ? `${seconds}s` : "Auto"}</button>)}
+            </div>
+            <p className="text-xs text-zinc-500">{reelLength
+              ? `The whole video lands within about 2 seconds of ${reelLength}s, logo included.`
+              : editing ? "Auto keeps the current length unless your prompt asks for another." : "Auto lets the AI choose, usually 15 to 35 seconds."}</p>
+          </div>
           <label className="flex min-h-11 items-center gap-2 text-sm"><input className="size-4 accent-violet-400" type="checkbox" checked={project.logo} disabled={locked}
             onChange={(event) => change((current) => ({ ...current, logo: event.target.checked }))} /> QTM logo at the end</label>
           <div className="grid gap-2">
-            <button type="button" disabled={locked || !(project.clips.length || hasReel || (driveConnected && (driveSource || command.trim())))}
+            <button type="button" disabled={locked || !(project.clips.length || (driveConnected && (driveSource || command.trim())))}
               className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-5 text-base font-semibold text-white shadow-lg shadow-violet-900/40 transition hover:from-violet-500 hover:to-fuchsia-500 disabled:opacity-50"
               onClick={() => {
                 const prompt = command.trim();
-                if (hasReel) {
+                if (editing) {
                   if (!prompt) { setError("Type what you'd like to change first. Fix: describe the change, or tap Start over to make a new reel."); return; }
                   void run("Applying your changes…", () => reviseReel(prompt));
                 } else {
@@ -1290,9 +1368,9 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                 }
               }}>
               {creatingReel ? <LoaderCircle className="size-5 animate-spin" /> : <Sparkles className="size-5" />}
-              {creatingReel ? "Creating your reel…" : hasReel ? "Apply changes" : "Create AI reel"}
+              {creatingReel ? "Creating your reel…" : editing ? "Apply changes" : "Create AI reel"}
             </button>
-            {hasReel && <button type="button" className={button} disabled={locked || !project.clips.length}
+            {editing && <button type="button" className={button} disabled={locked || !project.clips.length}
               onClick={() => void run("Starting a new reel…", async () => {
                 setCreatingReel(true);
                 try { await createAiReel(command.trim()); setCommand(""); } finally { setCreatingReel(false); }
@@ -1341,7 +1419,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       compare={compare} onCloseCompare={() => setCompare(null)}
       onPlay={(id) => void run("Opening version…", () => playVersion(id))}
       onCompare={(id) => void run("Opening versions…", () => compareVersion(id))}
-      onRestore={(id) => void run("Restoring version…", () => restoreVersion(id))} />}
+      onRestore={(id) => void run("Restoring version…", () => restoreVersion(id))}
+      onDelete={(ids) => void run(ids.length > 1 ? "Deleting versions…" : "Deleting version…", () => deleteVersions(ids))} />}
 
 
   </div>;

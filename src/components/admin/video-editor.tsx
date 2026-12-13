@@ -27,6 +27,11 @@ const panel = "min-w-0 rounded-xl border border-white/10 bg-[#15151b]";
 type Asset = { asset: string; url: string };
 type DriveFile = { id: string; name: string; mimeType: string; size?: string };
 type DrivePage = { files: DriveFile[]; nextPageToken?: string };
+type DriveSource = { id: string; name: string };
+type Gathered = {
+  folder: DriveSource; total: number; tooLarge: number; limit: number; costs: CostSummary | null;
+  files: { id: string; name: string; mimeType: string; size: number }[];
+};
 type Plan = { project: Project; note: string; removed: Removed[]; animate: string[]; neon: string[]; costs: CostSummary | null };
 type ReelExport = Asset & { suggestions: Suggestion[] };
 /** One exported version of the reel, kept so revisions can be compared and restored. */
@@ -57,6 +62,7 @@ const EXAMPLES = [
   "Night vibe: dark moody grade, glitch logo intro, glowing captions, AI neon streaks on the best after shot, book-now ending.",
   "Interior makeover: dirty seats and carpets first, the cleaning, then the fresh interior in slow-mo. Captions INSIDE & OUT.",
   "Oddly satisfying: the most satisfying cleaning moments only, foam, suds and drips, slow-mo and smooth fades.",
+  "Use my newest Drive folder: before → after story, quick cuts, a slow-mo reveal at the end and the book-now ending.",
   "Countdown style: three quick before shots, three quick process shots, then one long after shot, punch-ins on every cut.",
   "Luxury feel: slow and elegant, after shots only, a glossy grade, bring the photos to life with AI motion, logo at the end.",
 ];
@@ -354,6 +360,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [shareFile, setShareFile] = useState<File | null>(null);
   const [drive, setDrive] = useState<DrivePage | null>(null);
   const [folderTrail, setFolderTrail] = useState<DriveFile[]>([]);
+  // A Drive folder to make the next reel from; the AI picks the best files in it.
+  const [driveSource, setDriveSource] = useState<DriveSource | null>(null);
   const [animation, setAnimation] = useState<Animation | null>(null);
   const [previewExport, setPreviewExport] = useState(false);
   const [sharedPreviewVolume, setSharedPreviewVolume] = useState<number | null>(null);
@@ -377,6 +385,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const history = useRef<Project[]>([]);
   const lastHistoryPush = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
+  const drivePanel = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const previewFrame = useRef<HTMLDivElement>(null);
   const renderedVideo = useRef<HTMLVideoElement>(null);
@@ -618,8 +627,8 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setSelectedId(clip.id);
   }
 
-  /** Upload a ready file straight to storage and put it on the timeline. */
-  async function storeFile(file: File, kind: Clip["kind"]) {
+  /** Upload a ready file straight to storage. */
+  async function uploadFile(file: File): Promise<Asset> {
     const { asset, url } = await api<Asset>("upload", {});
     let uploaded: Response;
     try {
@@ -633,7 +642,12 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         : `storage refused the upload (HTTP ${uploaded.status}). Fix: reload the page and try again.`);
     }
     const signed = await api<{ url: string }>("sign", { asset });
-    await addMedia({ asset, url: signed.url }, file.name, kind);
+    return { asset, url: signed.url };
+  }
+
+  /** Upload a ready file and put it on the timeline. */
+  async function storeFile(file: File, kind: Clip["kind"]) {
+    await addMedia(await uploadFile(file), file.name, kind);
   }
 
   /** Report compression progress with an estimate of the time left, based on the speed so far. */
@@ -649,6 +663,13 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
 
   /** Drive videos over 50 MB: stream them into the browser, compress them here, then upload the small copy. */
   async function importLargeDriveVideo(file: DriveFile) {
+    const { media, name, message } = await fetchLargeDriveVideo(file);
+    await addMedia(media, name, "video");
+    return message;
+  }
+
+  /** Stream, compress and upload a large Drive video without putting it on the timeline. */
+  async function fetchLargeDriveVideo(file: DriveFile) {
     setBusy(`Opening “${file.name}” from Drive…`);
     const access = await api<{ token: string; name: string; size: number }>("drive-stream", { id: file.id });
     const { compressDriveVideo } = await import("@/lib/video/compress");
@@ -662,8 +683,74 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     }
     setProgress(null);
     setBusy(`Uploading “${access.name}”…`);
-    await storeFile(compressed, "video");
-    return `“${access.name}” was ${megabytes(access.size)} in Drive, so it was compressed to ${megabytes(compressed.size)} on this phone.`;
+    const media = await uploadFile(compressed);
+    return { media, name: access.name, message: `“${access.name}” was ${megabytes(access.size)} in Drive, so it was compressed to ${megabytes(compressed.size)} on this phone.` };
+  }
+
+  /**
+   * Make a timeline from a Drive folder: the picked one, or the one the prompt names. The server's AI picks the best
+   * files when there are many; small files are copied by the server, big videos are compressed on this phone.
+   */
+  async function gatherFromDrive(prompt: string, folder: DriveSource | null, reel: string) {
+    setBusy(folder ? `Looking through “${folder.name}” in Drive…` : "Finding the Drive folder you named…");
+    const found = await api<Gathered>("drive-gather", { folder: folder?.id, prompt, reel });
+    if (found.costs) setCosts(found.costs);
+    const name = found.folder.name;
+    const results: ({ media: Asset; name: string; kind: Clip["kind"] } | null)[] = found.files.map(() => null);
+    const problems: string[] = [];
+    const compressed: string[] = [];
+    let done = 0;
+    const progress = () => setBusy(`Getting ${done} of ${found.files.length} files from “${name}”… Keep this tab open.`);
+    progress();
+    const fail = (file: { name: string }, reason: unknown) => {
+      const message = reason instanceof Error ? reason.message : "it couldn't be copied for an unknown reason.";
+      problems.push(`“${file.name}” was left out: ${message.charAt(0).toLowerCase() + message.slice(1)}`);
+    };
+    // Small files: a few at a time on the server. Big videos: one at a time, compressed on this phone.
+    const small = [...found.files.entries()].filter(([, file]) => file.size <= MAX_FILE_BYTES);
+    const big = [...found.files.entries()].filter(([, file]) => file.size > MAX_FILE_BYTES);
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      for (let next = small.shift(); next; next = small.shift()) {
+        const [index, file] = next;
+        try {
+          const imported = await api<Asset & { name: string; kind: Clip["kind"] }>("drive-import", { id: file.id });
+          results[index] = { media: imported, name: imported.name, kind: imported.kind };
+        } catch (reason) { fail(file, reason); }
+        done++;
+        progress();
+      }
+    }));
+    for (const [index, file] of big) {
+      try {
+        if (!file.mimeType.startsWith("video/")) throw new Error("it's a photo over 50 MB. Fix: download it from the Drive app and add it with Phone files.");
+        const large = await fetchLargeDriveVideo({ ...file, size: String(file.size) });
+        results[index] = { media: large.media, name: large.name, kind: "video" };
+        compressed.push(large.message);
+      } catch (reason) { fail(file, reason); }
+      setProgress(null);
+      done++;
+      progress();
+    }
+    setBusy("Reading the clips…");
+    const media: Record<string, string> = {};
+    const clips: Clip[] = [];
+    for (const item of results) {
+      if (!item) continue;
+      const sourceLength = item.kind === "video" ? await readDuration(item.media.url) : 2;
+      clips.push(clipDefaults(item.media.asset, item.name, item.kind, sourceLength));
+      media[item.media.asset] = item.media.url;
+    }
+    if (!clips.length) throw new Error(`None of the files in the Drive folder “${name}” could be copied. ${problems.join(" ")}`);
+    const timeline: Project = { ...project, clips: clips.slice(0, MAX_CLIPS) };
+    setUrls((all) => ({ ...all, ...media }));
+    change(() => timeline, true);
+    setSelectedId(null);
+    const picked = found.total > found.files.length
+      ? `From the Drive folder “${name}”, the AI picked ${found.files.length} of ${found.total} files.`
+      : `Used all ${found.total} file${found.total > 1 ? "s" : ""} from the Drive folder “${name}”.`;
+    const skippedBig = found.tooLarge
+      ? ` ${found.tooLarge} file${found.tooLarge > 1 ? "s were" : " was"} too big to copy from Drive (videos over 600 MB, photos over 50 MB).` : "";
+    return { timeline, urls: { ...urls, ...media }, summary: picked + skippedBig, problems: [...problems, ...compressed] };
   }
 
   async function upload(files: File[]) {
@@ -725,12 +812,12 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setDrive((current) => page && current ? { ...result, files: [...current.files, ...result.files] } : result);
   }
 
-  async function applyAiEdit(text?: string, reel = reelId, brief?: string) {
+  async function applyAiEdit(text?: string, reel = reelId, brief?: string, from = project, media = urls) {
     // The AI decides every effect from the prompt, so all of them are available to it. Before shots still stay original.
-    const base: Project = { ...project, effects: allEffects, enhanceAfter: true };
+    const base: Project = { ...from, effects: allEffects, enhanceAfter: true };
     // Frames are sent for typed edits too, so requests like “use the foam part of clip 2” can be seen.
     setBusy("Looking through your media…");
-    const frames = await sampleProject(base, urls);
+    const frames = await sampleProject(base, media);
     setBusy(text ? "Applying your changes…" : "Planning your reel…");
     const result = await api<Plan>("draft", { project: base, selected: null, command: text, frames, reel, brief: brief || undefined });
     change(() => result.project, true);
@@ -827,16 +914,20 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setNote(`${result.note || "Changes applied."} The new version is ready; compare it with earlier ones under Versions.${skipped ? ` ${skipped}` : ""}`);
   }
 
-  async function createAiReel(brief: string) {
+  async function createAiReel(brief: string, source: DriveSource | null = null) {
     const reel = crypto.randomUUID();
     setReelId(reel);
     setReport(null);
-    const plan = await applyAiEdit(undefined, reel, brief);
+    // With a picked Drive folder, or an empty timeline and a prompt that names a folder, the media comes from Drive.
+    const fromDrive = driveConnected && (source || (!project.clips.length && brief))
+      ? await gatherFromDrive(brief, source, reel) : null;
+    if (fromDrive) setDriveSource(null);
+    const plan = await applyAiEdit(undefined, reel, brief, fromDrive?.timeline, fromDrive?.urls);
     const spent = plan.costs?.reel ?? 0;
     const animated = await animatePhotos(plan.project, plan.animate, reel, spent);
     const neon = await withNeon(animated.timeline, plan.neon, reel);
     const timeline = neon.timeline;
-    const skipped = [...animated.skipped, ...neon.skipped];
+    const skipped = [...(fromDrive?.problems ?? []), ...animated.skipped, ...neon.skipped];
     try {
       await exportReel(timeline, "AI reel");
     } catch (reason) {
@@ -847,7 +938,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     if (summary) setCosts(summary);
     setReport({
       seconds: totalSeconds(timeline),
-      note: plan.note,
+      note: fromDrive ? `${fromDrive.summary} ${plan.note}` : plan.note,
       removed: plan.removed,
       skipped,
       cost: summary?.reel ?? null,
@@ -1050,12 +1141,21 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
             : <Link className={button} href="/admin/settings/google-drive"><FolderOpen className="size-4" /> Connect Drive</Link>}
         </div>
         <p className="mt-2 text-center text-xs text-zinc-500">Videos over 50 MB, from your phone or Drive, are compressed on this device before upload.</p>
-        {drive && <div className="mt-3 space-y-1 rounded-lg border border-white/10 p-2" aria-label="Google Drive files">
+        {drive && <div ref={drivePanel} className="mt-3 scroll-mt-4 space-y-1 rounded-lg border border-white/10 p-2" aria-label="Google Drive files">
           <div className="flex items-center justify-between gap-2 px-1 text-sm">
             <span className="truncate">{folderTrail.at(-1)?.name ?? "QTM Drive media"}</span>
             {folderTrail.length > 0 && <button className={button} disabled={locked} onClick={() => void run("Opening folder…", () => browse(folderTrail.slice(0, -1)))}>Back</button>}
             <button className={button} onClick={() => setDrive(null)}>Close</button>
           </div>
+          {folderTrail.length > 0 && <button type="button" disabled={locked}
+            className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-violet-600 px-3 text-sm font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+            onClick={() => {
+              const folder = folderTrail.at(-1)!;
+              setDriveSource({ id: folder.id, name: folder.name });
+              setDrive(null);
+              setNote(`The next AI reel will use the Drive folder “${folder.name}”. Describe the reel, then tap Create AI reel.`);
+              document.querySelector("[data-guide=create]")?.scrollIntoView({ behavior: "smooth", block: "start" });
+            }}><Sparkles className="size-4" /> Make an AI reel from this folder</button>}
           <ul className="grid max-h-80 grid-cols-3 gap-1.5 overflow-y-auto p-0.5 sm:max-h-96 sm:gap-2">
             {drive.files.map((file) => {
               const folder = file.mimeType.endsWith(".folder");
@@ -1156,10 +1256,26 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                 onClick={() => setCommand(example)}>{example}</button>;
             })}
           </div>
+          {driveConnected && !hasReel && <div className="space-y-1.5 rounded-xl border border-white/10 bg-white/5 p-2.5" aria-label="Media from Google Drive">
+            {driveSource
+              ? <div className="flex items-center gap-2 text-sm">
+                <FolderOpen className="size-4 shrink-0 text-sky-300" />
+                <span className="min-w-0 flex-1 truncate">From Drive: <strong>{driveSource.name}</strong></span>
+                <button type="button" className={button} disabled={locked} aria-label="Don't use this Drive folder" onClick={() => setDriveSource(null)}><X className="size-4" /></button>
+              </div>
+              : <button type="button" className={`${button} w-full`} disabled={locked}
+                onClick={() => void run("Opening Drive…", async () => {
+                  await browse([]);
+                  requestAnimationFrame(() => drivePanel.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+                })}><FolderOpen className="size-4" /> Pick a Drive folder</button>}
+            <p className="text-xs text-zinc-400">{driveSource
+              ? `The AI picks the best ${project.clips.length ? "files and replaces the timeline (Undo brings it back)" : "files"}, up to 15.`
+              : project.clips.length ? "Or pick a Drive folder and the AI chooses the best files from it." : "Or name the folder in your prompt, like “use the Golf GTI folder” or “my newest Drive folder”."}</p>
+          </div>}
           <label className="flex min-h-11 items-center gap-2 text-sm"><input className="size-4 accent-violet-400" type="checkbox" checked={project.logo} disabled={locked}
             onChange={(event) => change((current) => ({ ...current, logo: event.target.checked }))} /> QTM logo at the end</label>
           <div className="grid gap-2">
-            <button type="button" disabled={locked || !project.clips.length}
+            <button type="button" disabled={locked || !(project.clips.length || hasReel || (driveConnected && (driveSource || command.trim())))}
               className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 px-5 text-base font-semibold text-white shadow-lg shadow-violet-900/40 transition hover:from-violet-500 hover:to-fuchsia-500 disabled:opacity-50"
               onClick={() => {
                 const prompt = command.trim();
@@ -1169,7 +1285,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                 } else {
                   void run("Starting your reel…", async () => {
                     setCreatingReel(true);
-                    try { await createAiReel(prompt); setCommand(""); } finally { setCreatingReel(false); }
+                    try { await createAiReel(prompt, driveSource); setCommand(""); } finally { setCreatingReel(false); }
                   });
                 }
               }}>
@@ -1183,7 +1299,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
               })}><Sparkles className="size-4" /> Start over with this prompt</button>}
           </div>
           <p className="text-xs text-zinc-500">
-            {project.clips.length ? "The AI picks the order, pacing, cuts, captions and effects. Before shots always stay original." : "Add your photos and clips first."}
+            {project.clips.length || driveSource ? "The AI picks the order, pacing, cuts, captions and effects. Before shots always stay original." : driveConnected ? "Add photos and clips, or use a Drive folder." : "Add your photos and clips first."}
             {" "}Neon streaks cost about {formatUsd(neonCost({ kind: "image", length: 3, speed: "normal", sourceLength: 3 }))} per shot{animationEnabled ? "" : " (needs fal.ai set up)"}. Every reel stays under {formatUsd(REEL_BUDGET_USD)}.
           </p>
         </section>

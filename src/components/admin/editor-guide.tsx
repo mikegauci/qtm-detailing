@@ -17,7 +17,7 @@ const STEPS: Step[] = [
   },
   {
     target: "create", title: "3. Describe your reel",
-    body: "Type what you want, or tap one of the example prompts (Shuffle shows more). Pick a length (Auto, 15, 30, 45 or 60 seconds, logo included), then tap Create AI reel. The AI picks the order, cuts, captions and effects and exports the video. Every reel stays under $3.",
+    body: "Type what you want, or tap one of the example prompts (Shuffle shows more). Pick a length (Auto, 15, 30, 45 or 60 seconds, logo included), then tap Create AI reel. The AI picks the order, cuts, captions and effects and exports the video. You can switch apps while it works: it picks up where it left off when you come back, and a bar at the top shows the progress. Every reel stays under $3.",
   },
   {
     target: "drive-folder", title: "4. Or use a Drive folder",

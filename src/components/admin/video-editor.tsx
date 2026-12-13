@@ -42,6 +42,19 @@ const MAX_VERSIONS = 12;
 const LENGTHS = [null, 15, 30, 45, 60] as const;
 const URL_LIFETIME_MS = 50 * 60_000;
 type Ticket = { id: string; signature: string; costs: CostSummary };
+type JobFile = Asset & { signedAt: number; name: string; kind: Clip["kind"] };
+/** A running AI reel, saved after every step so it can carry on after the phone pauses or reloads the page. */
+type Job = {
+  kind: "create" | "revise"; reel: string; prompt: string; source: DriveSource | null; seconds: number | null;
+  stage: "gather" | "plan" | "animate" | "neon" | "render" | "finish";
+  gathered?: Gathered; imported?: Record<string, JobFile | null>; summary?: string;
+  timeline?: Project; plan?: { note: string; removed: Removed[]; animate: string[]; neon: string[] };
+  tickets: Record<string, { id: string; signature: string }>; handled: string[]; problems: string[]; started: number;
+};
+const JOB_STEPS: Record<Job["stage"], string> = {
+  gather: "Getting files from Drive", plan: "Planning the edit", animate: "AI photo motion", neon: "AI neon streaks",
+  render: "Rendering the video", finish: "Finishing",
+};
 type Animation = { id: string; signature: string; clip: Clip };
 type Report = { seconds: number; note: string; removed: Removed[]; skipped: string[]; cost: number | null };
 type Frame = { id: string; at: number | null; jpeg: string };
@@ -53,12 +66,12 @@ type Frame = { id: string; at: number | null; jpeg: string };
 const EXAMPLES = [
   "Classic transformation: dirty before shots first, a few quick process clips, then a big slow-mo reveal of the finished car. Caption the reveal.",
   "Calm and satisfying: slow-mo foam and water beading, smooth fades between shots, no captions. Let every shot breathe.",
-  "Fast and energetic: quick cuts on the beat, speed ramps and zoom punch-ins, short punchy captions, under 15 seconds.",
+  "Fast and energetic: quick cuts on the beat, speed ramps and flash cuts, short punchy captions, under 15 seconds.",
   "Premium and cinematic: moody colour grade on the after shots, slow reveals, glitch logo intro, end on the best shine shot.",
   "Before vs after back to back: each dirty shot followed straight away by the clean version, flash cut between them, captions BEFORE and AFTER.",
   "Relaxing deep clean: smooth pacing, slow-mo on the pressure washer and the rinse, a soft ending on the finished paint. No text.",
   "Hype reel: open with the logo, whip and glitch transitions, speed ramps into every reveal, bold captions, book-now ending.",
-  "Showroom finish: start on the cleanest after shot, slow push-ins over the paint and wheels, rich colour, a single caption at the end.",
+  "Showroom finish: start on the cleanest after shot, slow-mo over the paint and wheels, rich colour, a single caption at the end.",
   "Rescue story: open on the dirtiest shot with the caption THIS WAS BAD, show the work, end with the reveal and the caption WORTH IT.",
   "Quiet details: close-ups of wheels, badges and seats, slow and smooth, no captions, ending on the logo.",
   "15-second teaser: only the best moments, fast cuts, one speed ramp into the final reveal, no captions.",
@@ -66,7 +79,7 @@ const EXAMPLES = [
   "Interior makeover: dirty seats and carpets first, the cleaning, then the fresh interior in slow-mo. Captions INSIDE & OUT.",
   "Oddly satisfying: the most satisfying cleaning moments only, foam, suds and drips, slow-mo and smooth fades.",
   "Use my newest Drive folder: before → after story, quick cuts, a slow-mo reveal at the end and the book-now ending.",
-  "Countdown style: three quick before shots, three quick process shots, then one long after shot, punch-ins on every cut.",
+  "Countdown style: three quick before shots, three quick process shots, then one long after shot, flash cuts between them.",
   "Luxury feel: slow and elegant, after shots only, a glossy grade, bring the photos to life with AI motion, logo at the end.",
 ];
 
@@ -240,11 +253,13 @@ async function sampleProject(project: Project, urls: Record<string, string>) {
 }
 
 async function waitForAnimation(ticket: { id: string; signature: string }, minutes = 6) {
+  // Checks at least once after the deadline, so a job that finished while the phone was away is still picked up.
   const deadline = Date.now() + minutes * 60_000;
-  while (Date.now() < deadline) {
+  for (;;) {
     await new Promise((resolve) => setTimeout(resolve, 4500));
     const result = await api<Asset | { pending: true }>("animation-status", ticket);
     if (!("pending" in result)) return result;
+    if (Date.now() > deadline) break;
   }
   throw new Error(`fal.ai hadn't finished the AI clip after ${minutes} minutes. Fix: try again later.`);
 }
@@ -374,7 +389,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
   const [costs, setCosts] = useState<CostSummary | null>(null);
   const [report, setReport] = useState<Report | null>(null);
   const [historySize, setHistorySize] = useState(0);
-  const [creatingReel, setCreatingReel] = useState(false);
   const [versions, setVersions] = useState<Version[]>([]);
   const [reelLength, setReelLength] = useState<number | null>(null);
   const [compare, setCompare] = useState<[string, string] | null>(null);
@@ -386,7 +400,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     window.dispatchEvent(new Event(GUIDE_KEY));
   }
   const urlsRef = useRef(urls);
-  useEffect(() => { urlsRef.current = urls; }, [urls]);
+  useEffect(() => { urlsRef.current = { ...urlsRef.current, ...urls }; }, [urls]);
   const history = useRef<Project[]>([]);
   const lastHistoryPush = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -409,6 +423,47 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
 
   const latest = useRef(project);
   useEffect(() => { latest.current = project; }, [project]);
+  const jobKey = `${storageKey}:job`;
+  const jobRef = useRef<Job | null>(null);
+  const jobRunning = useRef(false);
+  const wasHidden = useRef(false);
+  const [jobStage, setJobStage] = useState<{ stage: Job["stage"]; kind: Job["kind"]; drive: boolean } | null>(null);
+  const creatingReel = jobStage?.kind === "create";
+  // The status message scrolls away; a slim copy stays pinned to the top while the AI works.
+  const statusBox = useRef<HTMLDivElement>(null);
+  const [statusInView, setStatusInView] = useState(true);
+  useEffect(() => {
+    const box = statusBox.current;
+    if (!box) return;
+    const observer = new IntersectionObserver(([entry]) => setStatusInView(entry.isIntersecting));
+    observer.observe(box);
+    return () => observer.disconnect();
+  });
+
+  // Note when the page goes into the background, so a step that fails meanwhile is retried instead of reported.
+  useEffect(() => {
+    const onChange = () => {
+      if (document.hidden) wasHidden.current = true;
+      else if (jobRef.current && !jobRunning.current) void runJob();
+    };
+    document.addEventListener("visibilitychange", onChange);
+    return () => document.removeEventListener("visibilitychange", onChange);
+  });
+
+  // A job that was running when the page was closed or reloaded carries on once the draft is back.
+  useEffect(() => {
+    if (!loaded || jobRef.current) return;
+    let saved: Job | null = null;
+    try { saved = JSON.parse(localStorage.getItem(jobKey) ?? "null"); } catch { saved = null; }
+    if (!saved?.stage || !saved.reel) return;
+    if (timestamp() - saved.started > 6 * 3600_000) { localStorage.removeItem(jobKey); return; }
+    saveJob(saved);
+    setReelId(saved.reel);
+    setNote("Picking up your AI reel where it left off…");
+    void runJob();
+    // Runs once when the draft has loaded.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded]);
 
   useEffect(() => {
     const frame = previewFrame.current;
@@ -556,7 +611,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
         setAnimation(null);
       } catch (reason) {
         if (active) {
-          setError(reason instanceof Error ? reason.message : "The photo animation failed for an unknown reason. Fix: try again, or use Gentle photo zoom.");
+          setError(reason instanceof Error ? reason.message : "The photo animation failed for an unknown reason. Fix: try again, or keep the still photo.");
           setAnimation(null);
         }
       }
@@ -693,72 +748,6 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     return { media, name: access.name, message: `“${access.name}” was ${megabytes(access.size)} in Drive, so it was compressed to ${megabytes(compressed.size)} on this phone.` };
   }
 
-  /**
-   * Make a timeline from a Drive folder: the picked one, or the one the prompt names. The server's AI picks the best
-   * files when there are many; small files are copied by the server, big videos are compressed on this phone.
-   */
-  async function gatherFromDrive(prompt: string, folder: DriveSource | null, reel: string) {
-    setBusy(folder ? `Looking through “${folder.name}” in Drive…` : "Finding the Drive folder you named…");
-    const found = await api<Gathered>("drive-gather", { folder: folder?.id, prompt, reel });
-    if (found.costs) setCosts(found.costs);
-    const name = found.folder.name;
-    const results: ({ media: Asset; name: string; kind: Clip["kind"] } | null)[] = found.files.map(() => null);
-    const problems: string[] = [];
-    const compressed: string[] = [];
-    let done = 0;
-    const progress = () => setBusy(`Getting ${done} of ${found.files.length} files from “${name}”… Keep this tab open.`);
-    progress();
-    const fail = (file: { name: string }, reason: unknown) => {
-      const message = reason instanceof Error ? reason.message : "it couldn't be copied for an unknown reason.";
-      problems.push(`“${file.name}” was left out: ${message.charAt(0).toLowerCase() + message.slice(1)}`);
-    };
-    // Small files: a few at a time on the server. Big videos: one at a time, compressed on this phone.
-    const small = [...found.files.entries()].filter(([, file]) => file.size <= MAX_FILE_BYTES);
-    const big = [...found.files.entries()].filter(([, file]) => file.size > MAX_FILE_BYTES);
-    await Promise.all(Array.from({ length: 3 }, async () => {
-      for (let next = small.shift(); next; next = small.shift()) {
-        const [index, file] = next;
-        try {
-          const imported = await api<Asset & { name: string; kind: Clip["kind"] }>("drive-import", { id: file.id });
-          results[index] = { media: imported, name: imported.name, kind: imported.kind };
-        } catch (reason) { fail(file, reason); }
-        done++;
-        progress();
-      }
-    }));
-    for (const [index, file] of big) {
-      try {
-        if (!file.mimeType.startsWith("video/")) throw new Error("it's a photo over 50 MB. Fix: download it from the Drive app and add it with Phone files.");
-        const large = await fetchLargeDriveVideo({ ...file, size: String(file.size) });
-        results[index] = { media: large.media, name: large.name, kind: "video" };
-        compressed.push(large.message);
-      } catch (reason) { fail(file, reason); }
-      setProgress(null);
-      done++;
-      progress();
-    }
-    setBusy("Reading the clips…");
-    const media: Record<string, string> = {};
-    const clips: Clip[] = [];
-    for (const item of results) {
-      if (!item) continue;
-      const sourceLength = item.kind === "video" ? await readDuration(item.media.url) : 2;
-      clips.push(clipDefaults(item.media.asset, item.name, item.kind, sourceLength));
-      media[item.media.asset] = item.media.url;
-    }
-    if (!clips.length) throw new Error(`None of the files in the Drive folder “${name}” could be copied. ${problems.join(" ")}`);
-    const timeline: Project = { ...project, clips: clips.slice(0, MAX_CLIPS) };
-    setUrls((all) => ({ ...all, ...media }));
-    change(() => timeline, true);
-    setSelectedId(null);
-    const picked = found.total > found.files.length
-      ? `From the Drive folder “${name}”, the AI picked ${found.files.length} of ${found.total} files.`
-      : `Used all ${found.total} file${found.total > 1 ? "s" : ""} from the Drive folder “${name}”.`;
-    const skippedBig = found.tooLarge
-      ? ` ${found.tooLarge} file${found.tooLarge > 1 ? "s were" : " was"} too big to copy from Drive (videos over 600 MB, photos over 50 MB).` : "";
-    return { timeline, urls: { ...urls, ...media }, summary: picked + skippedBig, problems: [...problems, ...compressed] };
-  }
-
   async function upload(files: File[]) {
     const available = MAX_CLIPS - project.clips.length;
     const list = files.slice(0, available);
@@ -830,7 +819,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     });
   }
 
-  async function applyAiEdit(text?: string, reel = reelId, brief?: string, from = project, media = urls) {
+  async function applyAiEdit(text?: string, reel = reelId, brief?: string, from = project, media = urls, seconds = reelLength) {
     // The AI decides every effect from the prompt, so all of them are available to it. Before shots still stay original.
     const base: Project = { ...from, effects: allEffects, enhanceAfter: true };
     // Frames are sent for typed edits too, so requests like “use the foam part of clip 2” can be seen.
@@ -838,7 +827,7 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     const frames = await sampleProject(base, media);
     setBusy(text ? "Applying your changes…" : "Planning your reel…");
     const result = await api<Plan>("draft", {
-      project: base, selected: null, command: text, frames, reel, brief: brief || undefined, targetSeconds: reelLength ?? undefined,
+      project: base, selected: null, command: text, frames, reel, brief: brief || undefined, targetSeconds: seconds ?? undefined,
     });
     change(() => result.project, true);
     if (result.costs) setCosts(result.costs);
@@ -847,122 +836,318 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     return result;
   }
 
-  /** Swap the AI-chosen photos for generated motion clips, within the reel's budget. */
-  async function animatePhotos(timeline: Project, ids: string[], reel: string, spent: number) {
-    const affordable = Math.max(0, Math.floor((REEL_BUDGET_USD - spent + 1e-9) / ANIMATION_COST_USD));
-    const chosen = ids.slice(0, affordable);
-    const skipped: string[] = [];
-    if (ids.length > chosen.length) skipped.push(`${ids.length - chosen.length} photo animation(s) skipped to stay within the ${formatUsd(REEL_BUDGET_USD)} budget.`);
-    if (!chosen.length) return { timeline, skipped };
-    setBusy(`Animating ${chosen.length} photo${chosen.length > 1 ? "s" : ""} with AI… about 1–2 minutes. Keep this tab open.`);
-    const results = await Promise.allSettled(chosen.map(async (id) => {
-      const photo = timeline.clips.find((clip) => clip.id === id)!;
-      const ticket = await api<Ticket>("animate", { asset: photo.asset, reel });
-      setCosts(ticket.costs);
-      const media = await waitForAnimation(ticket);
-      const clip = generatedClip(photo, media.asset, await readDuration(media.url));
-      setUrls((all) => ({ ...all, [media.asset]: media.url }));
-      return [id, setClipDuration({ ...clip, transition: photo.transition, punch: photo.punch }, photo.length)] as const;
-    }));
-    const replacements = new Map(results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []));
-    for (const [index, result] of results.entries()) {
-      if (result.status === "fulfilled") continue;
-      const name = timeline.clips.find((clip) => clip.id === chosen[index])?.name ?? "A photo";
-      const why = result.reason instanceof Error ? result.reason.message : "unknown error";
-      skipped.push(`“${name}” wasn't animated, so the still photo was kept: ${why}`);
-    }
-    const animated = { ...timeline, clips: timeline.clips.map((clip) => replacements.get(clip.id) ?? clip) };
-    if (replacements.size) change(() => animated);
-    return { timeline: animated, skipped };
-  }
-
-  /** Swap shots for AI neon versions, within the reel's budget. */
-  async function addNeon(timeline: Project, ids: string[], reel: string, spent: number) {
-    const skipped: string[] = [];
-    let left = REEL_BUDGET_USD - spent;
-    const chosen: Clip[] = [];
-    for (const id of ids) {
-      const clip = timeline.clips.find((item) => item.id === id);
-      if (!clip) continue;
-      const problem = neonProblem(timeline, clip);
-      if (problem) { skipped.push(`“${clip.name}” didn't get neon streaks: ${problem}.`); continue; }
-      const cost = neonCost(clip);
-      if (cost > left + 1e-9) { skipped.push(`Neon streaks on “${clip.name}” (${formatUsd(cost)}) were skipped to stay within the ${formatUsd(REEL_BUDGET_USD)} budget.`); continue; }
-      left -= cost;
-      chosen.push(clip);
-    }
-    if (!chosen.length) return { timeline, skipped };
-    setBusy(`Adding neon streaks to ${chosen.length} shot${chosen.length > 1 ? "s" : ""} with AI… usually 2–5 minutes. Keep this tab open.`);
-    const results = await Promise.allSettled(chosen.map(async (clip) => {
-      const ticket = await api<Ticket>("neon", { clip, reel, enhanceAfter: timeline.enhanceAfter });
-      setCosts(ticket.costs);
-      const media = await waitForAnimation(ticket, 10);
-      setUrls((all) => ({ ...all, [media.asset]: media.url }));
-      return [clip.id, neonClip(clip, media.asset, await readDuration(media.url))] as const;
-    }));
-    const replacements = new Map(results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []));
-    for (const [index, result] of results.entries()) {
-      if (result.status === "fulfilled") continue;
-      skipped.push(`“${chosen[index].name}” kept its original look: ${result.reason instanceof Error ? result.reason.message : "unknown error"}`);
-    }
-    if (!replacements.size) return { timeline, skipped };
-    const updated = { ...timeline, clips: timeline.clips.map((clip) => replacements.get(clip.id) ?? clip) };
-    change(() => updated, true);
-    return { timeline: updated, skipped };
-  }
-
-  async function withNeon(timeline: Project, ids: string[], reel: string) {
-    if (!ids.length || !timeline.effects.neon) return { timeline, skipped: [] as string[] };
-    const summary = await api<CostSummary>("costs", { reel });
-    setCosts(summary);
-    return addNeon(timeline, ids, reel, summary.reel);
-  }
-
   async function exportReel(timeline: Project, label: string) {
-    setBusy("Exporting your reel… Keep this tab open.");
+    setBusy("Rendering your reel… about 1–2 minutes.");
     await render(timeline, label);
     return timeline;
   }
 
-  /** A follow-up prompt: apply the change and export straight away as a new version. */
-  async function reviseReel(text: string) {
-    const result = await applyAiEdit(text);
-    const animated = await animatePhotos(result.project, result.animate, reelId, result.costs?.reel ?? 0);
-    const neon = await withNeon(animated.timeline, result.neon, reelId);
-    await exportReel(neon.timeline, text);
-    const skipped = [...animated.skipped, ...neon.skipped].join(" ");
-    setNote(`${result.note || "Changes applied."} The new version is ready; compare it with earlier ones under Versions.${skipped ? ` ${skipped}` : ""}`);
+  /**
+   * AI reels run as a saved job: each finished step is stored on this device, so the work picks up where it left off
+   * after switching apps (the phone pauses the page) or after the phone reloads the page.
+   */
+  function saveJob(next: Job | null) {
+    jobRef.current = next;
+    setJobStage(next ? { stage: next.stage, kind: next.kind, drive: Boolean(next.gathered || next.stage === "gather") } : null);
+    try {
+      if (next) localStorage.setItem(jobKey, JSON.stringify(next));
+      else localStorage.removeItem(jobKey);
+    } catch {
+      // Without local storage the job still runs; it just can't resume after a reload.
+    }
+    return next;
   }
 
-  async function createAiReel(brief: string, source: DriveSource | null = null) {
-    const reel = crypto.randomUUID();
-    setReelId(reel);
-    setReport(null);
-    // With a picked Drive folder, or an empty timeline and a prompt that names a folder, the media comes from Drive.
-    const fromDrive = driveConnected && (source || (!project.clips.length && brief))
-      ? await gatherFromDrive(brief, source, reel) : null;
-    if (fromDrive) setDriveSource(null);
-    const plan = await applyAiEdit(undefined, reel, brief, fromDrive?.timeline, fromDrive?.urls);
-    const spent = plan.costs?.reel ?? 0;
-    const animated = await animatePhotos(plan.project, plan.animate, reel, spent);
-    const neon = await withNeon(animated.timeline, plan.neon, reel);
-    const timeline = neon.timeline;
-    const skipped = [...(fromDrive?.problems ?? []), ...animated.skipped, ...neon.skipped];
-    try {
-      await exportReel(timeline, "AI reel");
-    } catch (reason) {
-      const detail = reason instanceof Error ? reason.message : "The render failed.";
-      throw new Error(`The AI edit is saved on your timeline. ${detail} Tap Export to retry.`);
+  function patchJob(update: (job: Job) => Job) {
+    const current = jobRef.current;
+    return current ? saveJob(update(current))! : null;
+  }
+
+  /** Errors from the phone pausing the page or losing signal: the step is tried again once the page is back. */
+  function retryable(reason: unknown) {
+    return wasHidden.current || (reason instanceof Error && reason.message === OFFLINE) || reason instanceof TypeError;
+  }
+
+  function whenBack() {
+    return new Promise<void>((resolve) => {
+      const check = () => {
+        if (document.hidden || !navigator.onLine) return;
+        window.clearInterval(timer);
+        window.setTimeout(resolve, 1500);
+      };
+      const timer = window.setInterval(check, 1000);
+      check();
+    });
+  }
+
+  async function startJob(kind: Job["kind"], prompt: string, source: DriveSource | null) {
+    const reel = kind === "create" ? crypto.randomUUID() : reelId;
+    if (kind === "create") {
+      setReelId(reel);
+      setReport(null);
     }
-    const summary = await api<CostSummary>("costs", { reel }).catch(() => null);
+    // With a picked Drive folder, or an empty timeline and a prompt that names a folder, the media comes from Drive.
+    const fromDrive = kind === "create" && driveConnected && Boolean(source || (!project.clips.length && prompt));
+    saveJob({
+      kind, reel, prompt, source, seconds: reelLength, stage: fromDrive ? "gather" : "plan",
+      timeline: fromDrive ? undefined : project, problems: [], tickets: {}, handled: [], started: timestamp(),
+    });
+    setCommand("");
+    await runJob();
+  }
+
+  async function runJob() {
+    if (jobRunning.current || !jobRef.current) return;
+    jobRunning.current = true;
+    setError("");
+    setNote("");
+    setReport((current) => jobRef.current?.kind === "create" ? null : current);
+    let tries = 0;
+    try {
+      while (jobRef.current) {
+        wasHidden.current = document.hidden;
+        try {
+          await stepJob(jobRef.current);
+          tries = 0;
+        } catch (reason) {
+          if (!retryable(reason) || tries >= 6) throw reason;
+          tries++;
+          setProgress(null);
+          setBusy("Paused while you were away. It carries on when this page is open again…");
+          await whenBack();
+        }
+      }
+    } catch (reason) {
+      const stage = jobRef.current?.stage;
+      saveJob(null);
+      const message = reason instanceof Error ? reason.message : "The AI reel stopped for an unknown reason. Fix: try again.";
+      setError(stage === "render" ? `The AI edit is saved on your timeline. ${message} Tap Export to retry.` : message);
+    } finally {
+      jobRunning.current = false;
+      setBusy("");
+      setProgress(null);
+    }
+  }
+
+  async function stepJob(job: Job) {
+    if (job.stage === "gather") return gatherStep(job);
+    if (job.stage === "plan") return planStep(job);
+    if (job.stage === "animate") return animateStep(job);
+    if (job.stage === "neon") return neonStep(job);
+    if (job.stage === "render") {
+      await render(job.timeline!, job.kind === "create" ? "AI reel" : job.prompt);
+      saveJob({ ...job, stage: "finish" });
+      return;
+    }
+    const plan = job.plan!;
+    if (job.kind === "revise") {
+      saveJob(null);
+      const skipped = job.problems.join(" ");
+      setNote(`${plan.note || "Changes applied."} The new version is ready; compare it with earlier ones under Versions.${skipped ? ` ${skipped}` : ""}`);
+      return;
+    }
+    const summary = await api<CostSummary>("costs", { reel: job.reel }).catch(() => null);
     if (summary) setCosts(summary);
+    saveJob(null);
     setReport({
-      seconds: totalSeconds(timeline),
-      note: fromDrive ? `${fromDrive.summary} ${plan.note}` : plan.note,
+      seconds: totalSeconds(job.timeline!),
+      note: job.summary ? `${job.summary} ${plan.note}` : plan.note,
       removed: plan.removed,
-      skipped,
+      skipped: job.problems,
       cost: summary?.reel ?? null,
     });
+  }
+
+  /** Signed links last an hour; a resumed job may need fresh ones. */
+  async function freshFile(file: JobFile) {
+    if (timestamp() - file.signedAt < URL_LIFETIME_MS) return file;
+    const { url } = await api<{ url: string }>("sign", { asset: file.asset });
+    return { ...file, url, signedAt: timestamp() };
+  }
+
+  /**
+   * Make a timeline from a Drive folder: the picked one, or the one the prompt names. The server's AI picks the best
+   * files when there are many; small files are copied by the server, big videos are compressed on this phone.
+   */
+  async function gatherStep(job: Job) {
+    if (!job.gathered) {
+      setBusy(job.source ? `Looking through “${job.source.name}” in Drive…` : "Finding the Drive folder you named…");
+      const found = await api<Gathered>("drive-gather", { folder: job.source?.id, prompt: job.prompt, reel: job.reel });
+      if (found.costs) setCosts(found.costs);
+      job = patchJob((current) => ({ ...current, gathered: found, imported: {} }))!;
+    }
+    const found = job.gathered!;
+    const name = found.folder.name;
+    const total = found.files.length;
+    const imported = () => jobRef.current?.imported ?? {};
+    const progress = () => setBusy(`Getting ${Object.keys(imported()).length} of ${total} files from “${name}”…`);
+    progress();
+    const keep = (id: string, file: JobFile | null, problem?: string) => {
+      patchJob((current) => ({
+        ...current, imported: { ...current.imported, [id]: file }, problems: problem ? [...current.problems, problem] : current.problems,
+      }));
+      progress();
+    };
+    const failure = (file: { name: string }, reason: unknown) => {
+      const message = reason instanceof Error ? reason.message : "it couldn't be copied for an unknown reason.";
+      return `“${file.name}” was left out: ${message.charAt(0).toLowerCase() + message.slice(1)}`;
+    };
+    // Small files: a few at a time on the server. Big videos: one at a time, compressed on this phone.
+    const waiting = found.files.filter((file) => !(file.id in imported()));
+    const small = waiting.filter((file) => file.size <= MAX_FILE_BYTES);
+    const big = waiting.filter((file) => file.size > MAX_FILE_BYTES);
+    let paused: unknown = null;
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      for (let file = small.shift(); file && !paused; file = small.shift()) {
+        try {
+          const copy = await api<Asset & { name: string; kind: Clip["kind"] }>("drive-import", { id: file.id });
+          keep(file.id, { asset: copy.asset, url: copy.url, signedAt: timestamp(), name: copy.name, kind: copy.kind });
+        } catch (reason) {
+          if (retryable(reason)) paused = reason;
+          else keep(file.id, null, failure(file, reason));
+        }
+      }
+    }));
+    if (paused) throw paused;
+    for (const file of big) {
+      try {
+        if (!file.mimeType.startsWith("video/")) throw new Error("it's a photo over 50 MB. Fix: download it from the Drive app and add it with Phone files.");
+        const large = await fetchLargeDriveVideo({ ...file, size: String(file.size) });
+        setProgress(null);
+        patchJob((current) => ({ ...current, problems: [...current.problems, large.message] }));
+        keep(file.id, { ...large.media, signedAt: timestamp(), name: large.name, kind: "video" });
+      } catch (reason) {
+        setProgress(null);
+        if (retryable(reason)) throw reason;
+        keep(file.id, null, failure(file, reason));
+      }
+    }
+    setBusy("Reading the clips…");
+    const media: Record<string, string> = {};
+    const clips: Clip[] = [];
+    for (const file of found.files) {
+      const saved = imported()[file.id];
+      if (!saved) continue;
+      const item = await freshFile(saved);
+      const sourceLength = item.kind === "video" ? await readDuration(item.url) : 2;
+      clips.push(clipDefaults(item.asset, item.name, item.kind, sourceLength));
+      media[item.asset] = item.url;
+    }
+    if (!clips.length) throw new Error(`None of the files in the Drive folder “${name}” could be copied. ${jobRef.current?.problems.join(" ") ?? ""}`);
+    const timeline: Project = { ...latest.current, clips: clips.slice(0, MAX_CLIPS) };
+    urlsRef.current = { ...urlsRef.current, ...media };
+    setUrls((all) => ({ ...all, ...media }));
+    change(() => timeline, true);
+    setSelectedId(null);
+    setDriveSource(null);
+    const picked = found.total > total
+      ? `From the Drive folder “${name}”, the AI picked ${total} of ${found.total} files.`
+      : `Used all ${found.total} file${found.total > 1 ? "s" : ""} from the Drive folder “${name}”.`;
+    const skippedBig = found.tooLarge
+      ? ` ${found.tooLarge} file${found.tooLarge > 1 ? "s were" : " was"} too big to copy from Drive (videos over 600 MB, photos over 50 MB).` : "";
+    patchJob((current) => ({ ...current, stage: "plan", timeline, summary: picked + skippedBig }));
+  }
+
+  async function planStep(job: Job) {
+    const from = job.timeline ?? latest.current;
+    const result = await applyAiEdit(job.kind === "revise" ? job.prompt : undefined, job.reel,
+      job.kind === "create" ? job.prompt : undefined, from, urlsRef.current, job.seconds);
+    patchJob((current) => ({
+      ...current, stage: "animate", timeline: result.project, handled: [],
+      plan: { note: result.note, removed: result.removed, animate: result.animate, neon: result.neon },
+    }));
+  }
+
+  /**
+   * Runs paid fal.ai jobs for the chosen shots. Tickets are saved as soon as they're issued, so a resumed job waits
+   * for the same fal.ai job instead of paying for a new one.
+   */
+  async function falStep(job: Job, ids: string[], kind: "animate" | "neon", next: Job["stage"]) {
+    const timeline = job.timeline!;
+    const waiting = ids.filter((id) => !job.handled.includes(id) && timeline.clips.some((clip) => clip.id === id));
+    if (waiting.length) {
+      const summary = await api<CostSummary>("costs", { reel: job.reel });
+      setCosts(summary);
+      let left = REEL_BUDGET_USD - summary.reel;
+      const chosen: Clip[] = [];
+      const skipped: string[] = [];
+      for (const id of waiting) {
+        const clip = timeline.clips.find((item) => item.id === id)!;
+        if (job.tickets[id]) { chosen.push(clip); continue; }
+        const problem = kind === "neon" ? neonProblem(timeline, clip) : null;
+        const cost = kind === "neon" ? neonCost(clip) : ANIMATION_COST_USD;
+        if (problem) skipped.push(`“${clip.name}” didn't get neon streaks: ${problem}.`);
+        else if (cost > left + 1e-9) {
+          skipped.push(kind === "neon"
+            ? `Neon streaks on “${clip.name}” (${formatUsd(cost)}) were skipped to stay within the ${formatUsd(REEL_BUDGET_USD)} budget.`
+            : `“${clip.name}” wasn't animated, to stay within the ${formatUsd(REEL_BUDGET_USD)} budget.`);
+        } else {
+          left -= cost;
+          chosen.push(clip);
+        }
+      }
+      const skippedIds = waiting.filter((id) => !chosen.some((clip) => clip.id === id));
+      patchJob((current) => ({ ...current, handled: [...current.handled, ...skippedIds], problems: [...current.problems, ...skipped] }));
+      if (chosen.length) {
+        setBusy(kind === "neon"
+          ? `Adding neon streaks to ${chosen.length} shot${chosen.length > 1 ? "s" : ""} with AI… usually 2–5 minutes. You can switch apps; it carries on when you're back.`
+          : `Animating ${chosen.length} photo${chosen.length > 1 ? "s" : ""} with AI… about 1–2 minutes. You can switch apps; it carries on when you're back.`);
+        let paused: unknown = null;
+        await Promise.all(chosen.map(async (clip) => {
+          try {
+            let ticket = jobRef.current?.tickets[clip.id];
+            if (!ticket) {
+              const issued = kind === "neon"
+                ? await api<Ticket>("neon", { clip, reel: job.reel, enhanceAfter: timeline.enhanceAfter })
+                : await api<Ticket>("animate", { asset: clip.asset, reel: job.reel });
+              setCosts(issued.costs);
+              ticket = { id: issued.id, signature: issued.signature };
+              const saved = ticket;
+              patchJob((current) => ({ ...current, tickets: { ...current.tickets, [clip.id]: saved } }));
+            }
+            const media = await waitForAnimation(ticket, kind === "neon" ? 10 : 6);
+            const length = await readDuration(media.url);
+            const made = kind === "neon"
+              ? neonClip(clip, media.asset, length)
+              : setClipDuration({ ...generatedClip(clip, media.asset, length), transition: clip.transition, punch: clip.punch }, clip.length);
+            urlsRef.current = { ...urlsRef.current, [media.asset]: media.url };
+            setUrls((all) => ({ ...all, [media.asset]: media.url }));
+            const updated = patchJob((current) => {
+              const { [clip.id]: done, ...tickets } = current.tickets;
+              void done;
+              return {
+                ...current, tickets, handled: [...current.handled, clip.id],
+                timeline: { ...current.timeline!, clips: current.timeline!.clips.map((item) => item.id === clip.id ? made : item) },
+              };
+            });
+            if (updated?.timeline) { const shown = updated.timeline; change(() => shown, kind === "neon"); }
+          } catch (reason) {
+            if (retryable(reason)) { paused = reason; return; }
+            const why = reason instanceof Error ? reason.message : "unknown error";
+            patchJob((current) => {
+              const { [clip.id]: failed, ...tickets } = current.tickets;
+              void failed;
+              return {
+                ...current, tickets, handled: [...current.handled, clip.id],
+                problems: [...current.problems, kind === "neon"
+                  ? `“${clip.name}” kept its original look: ${why}`
+                  : `“${clip.name}” wasn't animated, so the still photo was kept: ${why}`],
+              };
+            });
+          }
+        }));
+        if (paused) throw paused;
+      }
+    }
+    patchJob((current) => ({ ...current, stage: next, handled: [] }));
+  }
+
+  function animateStep(job: Job) {
+    return falStep(job, job.plan!.animate, "animate", "neon");
+  }
+
+  function neonStep(job: Job) {
+    return falStep(job, job.timeline!.effects.neon ? job.plan!.neon : [], "neon", "render");
   }
 
   async function render(timeline: Project, label: string) {
@@ -1045,10 +1230,15 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
     setShareFile(file);
   }
 
-  const locked = !loaded || Boolean(busy || animation);
+  const locked = !loaded || Boolean(busy || animation || jobStage);
+  const working = Boolean(busy || animation || jobStage);
+  const steps = jobStage ? (["gather", "plan", "animate", "neon", "render"] as const).filter((stage) => jobStage.drive || stage !== "gather") : [];
+  const stepIndex = jobStage ? Math.min(steps.length - 1, Math.max(0, (steps as readonly string[]).indexOf(jobStage.stage === "finish" ? "render" : jobStage.stage))) : 0;
+  const stepText = jobStage ? `Step ${stepIndex + 1} of ${steps.length}: ${JOB_STEPS[steps[stepIndex]]}` : "";
+  const barFraction = progress ? progress.fraction : jobStage ? (stepIndex + 0.5) / steps.length : null;
   const canDock = Boolean(lastRendered && previewScrolledPast);
   // Changing a reel needs one on the timeline; with an empty timeline, or a Drive folder picked, the box makes a new reel.
-  const editing = versions.length > 0 && project.clips.length > 0 && !driveSource;
+  const editing = versions.length > 0 && project.clips.length > 0 && !driveSource && jobStage?.kind !== "create";
   // The floating preview would cover the side-by-side comparison.
   const docked = canDock && !dockDismissed && !compare;
   const showingExport = Boolean(lastRendered && previewExport && !docked);
@@ -1100,12 +1290,25 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
       </p>}
     </header>
     {guide && <EditorGuide onClose={() => toggleGuide(false)} />}
-    {(busy || animation || note || error) && <div role={error ? "alert" : "status"}
-      className={`rounded-lg border px-3 py-2 text-sm ${error ? "border-red-400/40 text-red-200" : "border-white/10 text-zinc-200"} ${progress ? "fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top))] z-40 mx-auto max-w-lg bg-[#15151b]/95 shadow-2xl shadow-black/60 backdrop-blur" : ""}`}>
+    {working && !statusInView && !error && <button type="button" aria-label="AI progress, tap to see details"
+      className="fixed inset-x-3 top-[max(0.5rem,env(safe-area-inset-top))] z-40 mx-auto block max-w-lg rounded-xl border border-violet-400/30 bg-[#15151b]/95 px-3 py-2 text-left text-sm text-zinc-100 shadow-2xl shadow-black/60 backdrop-blur"
+      onClick={() => statusBox.current?.scrollIntoView({ behavior: "smooth", block: "center" })}>
+      <span className="flex items-center gap-2">
+        <LoaderCircle className="size-4 shrink-0 animate-spin text-violet-300" />
+        <span className="min-w-0 truncate">{busy || (animation && "Animating the photo with fal.ai…") || "Working…"}</span>
+      </span>
+      {stepText && <span className="mt-0.5 block text-xs text-zinc-400">{stepText}</span>}
+      {barFraction !== null && <span className="mt-1.5 block h-1 overflow-hidden rounded-full bg-white/10">
+        <span className="block h-full rounded-full bg-gradient-to-r from-violet-500 to-fuchsia-500 transition-[width] duration-500" style={{ width: `${Math.max(3, barFraction * 100)}%` }} />
+      </span>}
+    </button>}
+    {(working || note || error) && <div ref={statusBox} role={error ? "alert" : "status"}
+      className={`rounded-lg border px-3 py-2 text-sm ${error ? "border-red-400/40 text-red-200" : "border-white/10 text-zinc-200"}`}>
       <div className="flex items-center gap-2">
-        {(busy || animation) && <LoaderCircle className="size-4 shrink-0 animate-spin" />}
-        <span className="min-w-0">{error || busy || (animation && "Animating the photo with fal.ai…") || note}</span>
+        {working && <LoaderCircle className="size-4 shrink-0 animate-spin" />}
+        <span className="min-w-0">{error || busy || (animation && "Animating the photo with fal.ai…") || (jobStage && "Working…") || note}</span>
       </div>
+      {stepText && !error && <p className="mt-1 text-xs text-zinc-400">{stepText} · You can switch apps; it carries on when you&apos;re back.</p>}
       {progress && !error && <div className="mt-2">
         <div className="h-2 overflow-hidden rounded-full bg-white/10" role="progressbar" aria-label="Compression progress"
           aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress.fraction * 100)}>
@@ -1267,6 +1470,9 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
 
         <section className={`${panel} space-y-3 p-3 sm:p-4`} aria-label="Create with AI" data-guide="create">
           <div className="flex items-center gap-2"><Sparkles className="size-4 text-violet-300" /><h2 className="font-medium">{editing ? "Change your reel" : "Describe your reel"}</h2></div>
+          {working && <p className="flex items-center gap-2 rounded-lg border border-violet-400/30 bg-violet-500/10 px-3 py-2 text-sm text-violet-100" role="status">
+            <LoaderCircle className="size-4 shrink-0 animate-spin" /><span className="min-w-0">{stepText || busy || "Working…"}. The prompt is locked until it&apos;s done.</span>
+          </p>}
           {driveSource && !editing ? <div className="rounded-lg border border-white/15 bg-black/25 focus-within:border-violet-400/60">
             <div className="flex items-center gap-1 px-2 pt-2">
               <span className="inline-flex min-h-9 min-w-0 items-center gap-1.5 rounded-full border border-sky-400/40 bg-sky-500/15 pr-1 pl-2.5 text-sm text-sky-100" aria-label="Selected Drive folder">
@@ -1276,10 +1482,10 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
               </span>
             </div>
             <p className="px-3 pt-1 text-xs text-zinc-400">The AI picks the best {project.clips.length ? "files, up to 15, and replaces the timeline (Undo brings it back)" : "files, up to 15"}.</p>
-            <textarea className="min-h-24 w-full resize-y bg-transparent px-3 py-2 text-base text-white outline-none placeholder:text-zinc-500" aria-label="Prompt" maxLength={600} value={command} disabled={locked}
+            <textarea className="min-h-24 w-full resize-y bg-transparent px-3 py-2 disabled:cursor-not-allowed disabled:opacity-50 text-base text-white outline-none placeholder:text-zinc-500" aria-label="Prompt" maxLength={600} value={command} disabled={locked}
               onChange={(event) => setCommand(event.target.value)} placeholder="Describe the reel you want (optional), or tap an example below" />
           </div>
-          : <textarea className={input + " min-h-28 resize-y py-2"} aria-label="Prompt" maxLength={600} value={command} disabled={locked}
+          : <textarea className={input + " min-h-28 resize-y py-2 disabled:cursor-not-allowed disabled:opacity-50"} aria-label="Prompt" maxLength={600} value={command} disabled={locked}
             onChange={(event) => setCommand(event.target.value)}
             placeholder={editing ? "Describe what to change, or tap an example below" : "Describe the reel you want, or tap an example below"} />}
           {driveConnected && !driveSource && <div className="space-y-2 rounded-xl border border-sky-400/20 bg-sky-500/5 p-2.5" aria-label="Media from Google Drive" data-guide="drive-folder">
@@ -1359,22 +1565,16 @@ export function VideoEditor({ userId, driveConnected, animationEnabled }: {
                 const prompt = command.trim();
                 if (editing) {
                   if (!prompt) { setError("Type what you'd like to change first. Fix: describe the change, or tap Start over to make a new reel."); return; }
-                  void run("Applying your changes…", () => reviseReel(prompt));
+                  void startJob("revise", prompt, null);
                 } else {
-                  void run("Starting your reel…", async () => {
-                    setCreatingReel(true);
-                    try { await createAiReel(prompt, driveSource); setCommand(""); } finally { setCreatingReel(false); }
-                  });
+                  void startJob("create", prompt, driveSource);
                 }
               }}>
               {creatingReel ? <LoaderCircle className="size-5 animate-spin" /> : <Sparkles className="size-5" />}
               {creatingReel ? "Creating your reel…" : editing ? "Apply changes" : "Create AI reel"}
             </button>
             {editing && <button type="button" className={button} disabled={locked || !project.clips.length}
-              onClick={() => void run("Starting a new reel…", async () => {
-                setCreatingReel(true);
-                try { await createAiReel(command.trim()); setCommand(""); } finally { setCreatingReel(false); }
-              })}><Sparkles className="size-4" /> Start over with this prompt</button>}
+              onClick={() => void startJob("create", command.trim(), null)}><Sparkles className="size-4" /> Start over with this prompt</button>}
           </div>
           <p className="text-xs text-zinc-500">
             {project.clips.length || driveSource ? "The AI picks the order, pacing, cuts, captions and effects. Before shots always stay original." : driveConnected ? "Add photos and clips, or use a Drive folder." : "Add your photos and clips first."}

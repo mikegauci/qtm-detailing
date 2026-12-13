@@ -16,7 +16,6 @@ const planSchema = z.object({
     start: z.number().nullable(),
     length: z.number().nullable(),
     speed: z.enum(speeds).nullable(),
-    punch: z.boolean().nullable(),
     transition: z.enum(transitions).nullable(),
     animate: z.boolean().nullable(),
     neon: z.boolean().nullable(),
@@ -83,7 +82,7 @@ export type PlanResult = { project: Project; note: string; removed: Removed[]; a
 function fallbackPlan(project: Project, command?: string): PlanResult {
   if (command) throw new Error("Typed edits need OpenAI, which isn't set up. Fix: add OPENAI_API_KEY in Vercel (Settings → Environment Variables) and redeploy.");
   const clips = snapToBeats(fitDuration(project.clips, 20 - fixedSeconds(project)).map((clip) => ({
-    ...clip, motion: clip.kind === "image", transition: "cut" as const,
+    ...clip, motion: false, punch: false, transition: "cut" as const,
   })));
   return { project: { ...project, clips }, note: "Draft assembled with the QTM preset. OpenAI is unavailable.", removed: [], animate: [], neon: [], cost: 0 };
 }
@@ -104,14 +103,14 @@ export async function planProject(
     store: false,
     instructions: [
       "You are the editor for QTM Detailing, a car detailing business. You turn raw job-site photos and clips into a punchy vertical Instagram/Facebook reel in the style of top detailing accounts.",
-      "When creating a reel, follow the owner's brief for the look, pace, length and effects. With no brief, use the QTM house style: logo intro, fast cuts on the beat with zoom punch-ins, speed ramps and a few flash or glitch cuts, a slow-mo reveal, the book-now ending, no captions and no neon. Set intro, outro, captions and grade to turn those reel-wide effects on or off (outro is the BOOK YOUR DETAIL / DM US NOW ending on the logo card). Set introText, ctaTitle or ctaSubtitle only when the brief asks for different wording, in uppercase.",
+      "When creating a reel, follow the owner's brief for the look, pace, length and effects. With no brief, use the QTM house style: logo intro, fast cuts on the beat, speed ramps and a few flash or glitch cuts, a slow-mo reveal, the book-now ending, no captions and no neon. Set intro, outro, captions and grade to turn those reel-wide effects on or off (outro is the BOOK YOUR DETAIL / DM US NOW ending on the logo card). Set introText, ctaTitle or ctaSubtitle only when the brief asks for different wording, in uppercase.",
       "The paid AI effects cost real money, so use them only when the brief asks: neon for neon, light streaks, glow or light painting; animate for moving or animated photos. Grade only when the brief asks for a richer, glossier or more cinematic look.",
       "You get the timeline as JSON and labeled frame samples. Video frames are labeled with their source time in seconds, so use them to pick the best moment in each video (foam, water beading, paint-correction 50/50s, the glossy reveal). A few frames cannot show everything in a video.",
       "Tag every clip with a role: before (dirty or untouched condition), process (washing, foaming, polishing, interior work) or after (finished result). Use null only if truly unclear.",
       `Story: before shots first, then process, then the after reveal, ending on the strongest after shot. The QTM logo end card follows when logo is true and lasts ${LOGO_SECONDS} seconds; when intro is enabled a ${INTRO_SECONDS} second logo intro plays first.`,
       `Pacing: cut on a ${REEL_BPM} BPM house beat. Most clips 1 to 4 beats (0.5 to 2 seconds); give the final reveal more time. Total must stay under 60 seconds including the end card; usually 15 to 35 seconds, decide by how much good material there is.`,
       "You may drop clips that are blurry, too dark, shaky, near-duplicates or add nothing. Set keep false and give a short plain dropReason a customer could understand. Never drop more than half of the clips.",
-      `Only use these enabled effects: ${enabled.join(", ") || "none"}. speed: fast and ramp need speedRamp, slow needs slowMo (use it on beading, foam and reveals). punch needs punchIn (use on impact moments, not every clip). transition flash or whip need those effects; glitch needs glitch (a quick RGB-split hit; use it on 2 to 4 hard cuts, ideally into after shots). Vary transitions and use cut often. animate needs animate and is only for after photos when enhanceAfter is true; pick at most ${MAX_ANIMATIONS} of the best after photos. neon needs neon and adds AI neon light streaks along the car's body lines; it is only for after shots when enhanceAfter is true and costs money, so set neon true on at most ${MAX_NEON} of the most striking after shots (exterior shots with clear body lines, ideally 3 seconds or longer) and null elsewhere.`,
+      `Only use these enabled effects: ${enabled.join(", ") || "none"}. speed: fast and ramp need speedRamp, slow needs slowMo (use it on beading, foam and reveals). Never zoom: there are no zoom or push-in effects. transition flash or whip need those effects; glitch needs glitch (a quick RGB-split hit; use it on 2 to 4 hard cuts, ideally into after shots). Vary transitions and use cut often. animate needs animate and is only for after photos when enhanceAfter is true; pick at most ${MAX_ANIMATIONS} of the best after photos. neon needs neon and adds AI neon light streaks along the car's body lines; it is only for after shots when enhanceAfter is true and costs money, so set neon true on at most ${MAX_NEON} of the most striking after shots (exterior shots with clear body lines, ideally 3 seconds or longer) and null elsewhere.`,
       "captions needs captions. If the brief says how many captions or where (for example a single caption at the end), follow that exactly; otherwise give 3 to 5 key clips a short punchy uppercase caption of 1 to 4 words in the style of detailing reels, for example FRESH OUT THE BAY, INSIDE & OUT, DEEP CLEAN, SHINE RESTORED, or the make and model of the car being detailed when you can clearly read it on that car (like VOLVO V40). Never copy other text seen in the footage, such as signs, posters or other cars, and never invent claims or prices. Use null for every other clip, and null for all clips when captions is not enabled.",
       "Never change brightness of before or process shots. Brightness may only be set for after shots when enhanceAfter is true.",
       "start is the source time in seconds where the used part of a video begins; null for photos. length is the output length in seconds.",
@@ -173,7 +172,6 @@ export async function planProject(
     if (speed === "slow" && !effects.slowMo) speed = "normal";
     let transition = patch.transition ?? clip.transition;
     if ((transition === "flash" && !effects.flash) || (transition === "whip" && !effects.whip) || (transition === "glitch" && !effects.glitch)) transition = "cut";
-    const punch = effects.punchIn && (patch.punch ?? clip.punch);
     const enhance = canEnhance(project, { role });
     const caption = effects.captions ? (patch.caption === null ? (command ? clip.caption : null) : patch.caption.trim().toUpperCase().slice(0, 32) || null) : clip.caption;
     if (patch.animate && enhance && effects.animate && clip.kind === "image" && !clip.generated && animate.length < MAX_ANIMATIONS) {
@@ -181,8 +179,8 @@ export async function planProject(
     }
     const start = clip.kind === "image" ? 0 : limit(patch.start ?? clip.start, 0, Math.max(0, clip.sourceLength - MIN_CLIP_SECONDS * SPEED_RATE[speed]));
     const next: Clip = {
-      ...clip, role, speed, transition, punch, start, caption,
-      motion: clip.kind === "image" && !punch,
+      ...clip, role, speed, transition, punch: false, start, caption,
+      motion: false,
       volume: limit(patch.volume ?? clip.volume, 0, 150),
       brightness: enhance ? limit(patch.brightness ?? clip.brightness, -20, 20) : 0,
     };
@@ -193,8 +191,12 @@ export async function planProject(
 
   // Paid effects only when the owner asked for them; the model sometimes adds them anyway.
   const asked = command ?? brief ?? "";
-  if (!/anim|motion|moving|come alive|to life/i.test(asked)) animate.length = 0;
-  if (!/neon|light.?streak|light.?paint|glow/i.test(asked)) neon.length = 0;
+  const blocked: RegExp[] = [];
+  if (!/anim|motion|moving|come alive|to life/i.test(asked)) { animate.length = 0; blocked.push(/anim|AI motion/i); }
+  if (!/neon|light.?streak|light.?paint|glow/i.test(asked)) { neon.length = 0; blocked.push(/neon/i); }
+  // The model's note can still mention the effects that were just removed; drop those sentences.
+  const sentences = plan.note.match(/[^.!?]+[.!?]*\s*/g) ?? [plan.note];
+  plan.note = sentences.filter((sentence) => !blocked.some((pattern) => pattern.test(sentence))).join("").trim() || "Built the reel.";
 
   // The model sometimes describes neon in its note without marking a shot, so honour an explicit request directly.
   let neonNote = "";

@@ -63,9 +63,11 @@ npm start
 
 ## Image Editor
 
-Open /admin/image-editor as an admin. Connect Google Drive in Settings and open a vehicle folder. AI selection samples up to 60 eligible photos from the first 200 media files across the folder and two nested levels. Images must be readable by Sharp and at most 50 MB. For larger jobs choose a narrower folder or pick manually.
+Open /admin/image-editor as an admin. Connect Google Drive in Settings. Name a job in the prompt or choose Use a Drive folder, navigate to the job and tap Use this folder. A selected folder takes priority. Describe the shots and tap Create AI post. AI selection samples up to 60 eligible previews from the first 200 media files across the folder and two nested levels. Images must be readable by Sharp and at most 50 MB. For larger jobs choose a narrower folder or pick manually.
 
-AI actions send small Drive previews, filenames, subfolder names and job notes to OpenAI using OPENAI_API_KEY and the existing OPENAI_VIDEO_MODEL. Only use approved customer material. These requests incur usage separately from video cost tracking. Check the cover, after labels, claims, plates and faces before publishing. The optional edits are modest tonal adjustments chosen by vision analysis. Drive originals are never overwritten. Preview downloads and device sharing work without Meta credentials.
+Optional clip stills include MP4, MOV and WebM files up to 50 MB. AI ranks their Drive thumbnails alongside photos. Preview extracts a representative JPEG from the first 12 frames, which can differ from the thumbnail. Check the final image before posting.
+
+AI actions send small Drive previews, filenames, subfolder names, prompts and job notes to OpenAI using OPENAI_API_KEY and the existing OPENAI_VIDEO_MODEL. Prompt-based folder lookup also sends folder paths and modified dates under the configured media root. Only use approved customer material. These requests incur usage separately from video cost tracking. Check the cover, after labels, claims, plates and faces before publishing. The optional edits are modest tonal adjustments chosen by vision analysis. Drive originals are never overwritten. Preview downloads and device sharing work without Meta credentials.
 
 ### Direct publishing
 

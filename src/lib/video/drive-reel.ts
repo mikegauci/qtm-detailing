@@ -38,7 +38,7 @@ export async function findFolderForPrompt(prompt: string, folders: ReelDriveFold
     max_output_tokens: 400,
     store: false,
     instructions: [
-      "You find which Google Drive folder a car detailing business owner means in their reel request.",
+      "You find which Google Drive folder a car detailing business owner means in their social post or reel request.",
       "Match by car make and model, customer name, date, or words like latest, newest, last or yesterday (use the modified dates and today's date).",
       "Answer with the folder's number. Prefer the most specific folder that holds one job. Return null if the request doesn't name or clearly point to a folder, or if two folders fit equally well; then explain briefly in why.",
       SAFETY,

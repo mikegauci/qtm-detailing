@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { requireAdmin } from "@/lib/supabase/admin";
-import { downloadReelDriveFile, listReelDriveMedia } from "@/lib/google-drive";
+import {
+  downloadReelDriveFile,
+  listReelDriveMedia,
+  listReelDriveFolders,
+  getDriveRootFolderName,
+  findFolderByPath,
+} from "@/lib/google-drive";
+import { findFolderForPrompt } from "@/lib/video/drive-reel";
+import { makeVideoThumbnail } from "@/lib/video/ffmpeg";
 import { BUCKET, MAX_FILE_BYTES } from "@/lib/video/project";
 import { adjustment, analyse, renderPhoto } from "@/lib/photos/studio";
 import { destinations, publish } from "@/lib/photos/meta";
@@ -11,7 +19,13 @@ const id = z.string().regex(/^[\w-]{1,160}$/);
 const platform = z.enum(["Facebook", "Instagram"]);
 const brief = { notes: z.string().max(800), platform };
 const body = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("pick"), folder: id, ...brief }),
+  z.object({
+    action: z.literal("pick"),
+    folder: id.optional(),
+    prompt: z.string().trim().max(600).default(""),
+    clips: z.boolean().default(false),
+    ...brief,
+  }),
   z.object({
     action: z.literal("ideas"),
     sources: z
@@ -23,6 +37,7 @@ const body = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("render"),
     id,
+    still: z.boolean().default(false),
     after: z.boolean(),
     edit: adjustment,
     platform,
@@ -65,16 +80,38 @@ export async function POST(request: Request) {
     const input = body.parse(await request.json());
     switch (input.action) {
       case "pick": {
-        const { media, name } = await listReelDriveMedia(input.folder);
+        let source = input.folder;
+        if (!source) {
+          if (!input.prompt)
+            return fail("Pick a Drive folder or name a job in your prompt.");
+          const root = await findFolderByPath(getDriveRootFolderName());
+          if (!root)
+            return fail(
+              "Drive media folder not found. Pick a Drive folder manually.",
+            );
+          const match = await findFolderForPrompt(
+            input.prompt,
+            await listReelDriveFolders(root.id),
+          );
+          if (!match.folder)
+            return fail(
+              (match.why || "No clear folder match.") +
+                " Pick a Drive folder manually.",
+            );
+          source = match.folder.id;
+        }
+        const { media, name } = await listReelDriveMedia(source);
         const photos = media.filter(
           (p) =>
-            p.mimeType.startsWith("image/") &&
+            (p.mimeType.startsWith("image/") ||
+              (input.clips &&
+                /^video\/(mp4|quicktime|webm)$/.test(p.mimeType))) &&
             p.size > 0 &&
             p.size <= MAX_FILE_BYTES,
         );
         if (!photos.length)
           return fail(
-            "No photos under 50 MB found. Try a more specific folder.",
+            "No eligible shots found. Choose a folder with photos or enable clip stills (50 MB per file).",
           );
         const sample =
           photos.length <= 60
@@ -84,8 +121,14 @@ export async function POST(request: Request) {
                 (_, i) => photos[Math.round((i * (photos.length - 1)) / 59)],
               );
         return Response.json({
-          ...(await analyse(sample, input.notes, true, input.platform)),
-          name,
+          ...(await analyse(
+            sample,
+            input.notes,
+            true,
+            input.platform,
+            input.prompt,
+          )),
+          folder: { id: source, name },
         });
       }
       case "ideas":
@@ -97,9 +140,12 @@ export async function POST(request: Request) {
           input.id,
           MAX_FILE_BYTES,
         );
-        if (!mimeType.startsWith("image/")) return fail("Choose a photo.");
+        const clip =
+          input.still && /^video\/(mp4|quicktime|webm)$/.test(mimeType);
+        if (!clip && !mimeType.startsWith("image/"))
+          return fail("Choose a photo or supported clip.");
         const jpeg = await renderPhoto(
-          data,
+          clip ? await makeVideoThumbnail(data, "post") : data,
           input.after,
           input.edit,
           input.platform === "Instagram",

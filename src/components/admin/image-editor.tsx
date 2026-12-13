@@ -22,7 +22,12 @@ type Listing = {
   files: (DriveFolder & { mimeType: string })[];
   nextPageToken?: string;
 };
-type Suggestions = { photos: Photo[]; captions: string[]; reviewed: number };
+type Suggestions = {
+  folder?: DriveFolder;
+  photos: Photo[];
+  captions: string[];
+  reviewed: number;
+};
 const button =
   "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-white/15 px-3 text-sm font-medium transition enabled:hover:bg-white/10 active:scale-[.98] disabled:opacity-40";
 const primary =
@@ -65,10 +70,7 @@ function Preview({ file }: { file: File }) {
       title="Download photo"
     >
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
-        alt={file.name}
-        className="max-h-[55vh] w-full object-contain"
-      />
+      <img alt={file.name} className="max-h-[55vh] w-full object-contain" />
     </a>
   );
 }
@@ -82,6 +84,11 @@ export function ImageEditor({
   ai: boolean;
   accounts: Record<Platform, string>;
 }) {
+  const [pickedFrom, setPickedFrom] = useState("");
+  const [source, setSource] = useState<DriveFolder>();
+  const [prompt, setPrompt] = useState("");
+  const [clips, setClips] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [trail, setTrail] = useState<DriveFolder[]>([]);
   const [listing, setListing] = useState<Listing>();
   const [photos, setPhotos] = useState<Photo[]>([]);
@@ -108,7 +115,7 @@ export function ImageEditor({
       setBusy("");
     }
   }
-  function browse(stack: DriveFolder[], page?: string) {
+  function browse(stack: DriveFolder[], page?: string, foldersOnly = picking) {
     void run("Opening Drive…", async () => {
       const result = await api<Listing>(
         { folder: stack.at(-1)?.id, page },
@@ -120,10 +127,12 @@ export function ImageEditor({
           : result,
       );
       setTrail(stack);
+      setPicking(foldersOnly);
     });
   }
   function select(next: Photo[]) {
     setPhotos(next);
+    setPickedFrom("");
     setIdeas([]);
   }
   function suggest(pick: boolean) {
@@ -136,19 +145,26 @@ export function ImageEditor({
     void run(pick ? "Choosing photos…" : "Writing captions…", async () => {
       const result = await api<Suggestions>({
         action: pick ? "pick" : "ideas",
-        folder: folder?.id,
+        folder: source?.id,
+        prompt,
+        clips,
         notes,
         platform,
         sources: photos,
       });
       if (pick) {
         setPhotos(result.photos);
+        setListing(undefined);
+        setPicking(false);
+        setPickedFrom(result.folder?.name ?? "");
         toast.success(
           "Selected " +
             result.photos.length +
             " from " +
             result.reviewed +
-            " previews.",
+            " previews in " +
+            result.folder?.name +
+            ".",
         );
       } else {
         setPhotos(
@@ -176,6 +192,7 @@ export function ImageEditor({
         const res = await request({
           action: "render",
           id: p.id,
+          still: p.still,
           after: p.after,
           edit: enhance ? p.edit : "original",
           platform,
@@ -240,7 +257,8 @@ export function ImageEditor({
           Image Editor
         </h1>
         <p className="mt-1 text-sm text-zinc-400">
-          Choose up to 10 Drive photos for one post. Originals stay in Drive.
+          Let AI choose up to 10 shots from a Google Drive job, or select photos
+          yourself.
         </p>
       </header>
       <fieldset
@@ -324,35 +342,173 @@ export function ImageEditor({
           <>
             <div className="grid items-start gap-4 xl:grid-cols-2">
               <section className={panel}>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="font-semibold">Google Drive</h2>
-                  {connected ? (
-                    <button className={button} onClick={() => browse([])}>
-                      <FolderOpen size={16} />
-                      {listing ? "Drive home" : "Browse folders"}
-                    </button>
-                  ) : (
-                    <Link
-                      href="/admin/settings/google-drive"
-                      className={button}
-                    >
-                      Connect Drive
-                    </Link>
-                  )}
-                </div>
-                <p className="text-sm text-zinc-400">
-                  Open a job folder to let AI review up to 60 previews,
-                  including subfolders. Or tap individual photos.
-                </p>
-                {folder && ai && (
-                  <button
-                    className={primary + " w-full"}
-                    onClick={() => suggest(true)}
-                  >
-                    <Sparkles size={16} /> Pick the best photos
-                  </button>
+                <h2 className="font-semibold">
+                  Create a post from Google Drive
+                </h2>
+                {!connected ? (
+                  <Link href="/admin/settings/google-drive" className={button}>
+                    Connect Drive
+                  </Link>
+                ) : (
+                  <>
+                    {ai && (
+                      <>
+                        <label className="block space-y-2 text-sm">
+                          <span>Which shots should AI choose?</span>
+                          <textarea
+                            className={field}
+                            rows={3}
+                            maxLength={600}
+                            value={prompt}
+                            onChange={(e) => setPrompt(e.target.value)}
+                            placeholder={
+                              source
+                                ? "Choose 6 after shots. Start with the full car, then show the wheels and paintwork."
+                                : "Use the Golf GTI folder. Choose 6 after shots, including the wheels and paintwork."
+                            }
+                          />
+                        </label>
+                        {source ? (
+                          <div className="flex items-center gap-2 rounded-lg border border-sky-400/30 bg-sky-400/10 px-3 text-sm">
+                            <FolderOpen size={16} />
+                            <span className="min-w-0 flex-1 truncate">
+                              {source.name}
+                            </span>
+                            <button
+                              aria-label="Remove Drive folder"
+                              className={button}
+                              onClick={() => setSource(undefined)}
+                            >
+                              <X size={16} />
+                            </button>
+                          </div>
+                        ) : (
+                          <p className="text-sm text-zinc-400">
+                            Name the job in your prompt or choose its folder
+                            below. AI reviews up to 60 previews, including
+                            subfolders.
+                          </p>
+                        )}
+                        {!picking && (
+                          <button
+                            className={button + " w-full"}
+                            onClick={() => browse([], undefined, true)}
+                          >
+                            <FolderOpen size={16} />
+                            {source
+                              ? "Change Drive folder"
+                              : "Use a Drive folder"}
+                          </button>
+                        )}
+                        {picking && (
+                          <div className="space-y-2 rounded-lg border border-white/10 p-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                className={button}
+                                onClick={() => {
+                                  if (folder) browse(trail.slice(0, -1));
+                                  else {
+                                    setPicking(false);
+                                    setListing(undefined);
+                                  }
+                                }}
+                              >
+                                {folder ? "Back" : "Close"}
+                              </button>
+                              <span className="truncate text-sm">
+                                {folder?.name ?? "Google Drive"}
+                              </span>
+                            </div>
+                            {folder && (
+                              <button
+                                className={primary + " w-full"}
+                                onClick={() => {
+                                  setSource(folder);
+                                  setPicking(false);
+                                  setListing(undefined);
+                                }}
+                              >
+                                Use this folder
+                              </button>
+                            )}
+                            <ul className="max-h-64 overflow-auto">
+                              {listing?.files
+                                .filter((f) => f.mimeType.endsWith(".folder"))
+                                .map((f) => (
+                                  <li key={f.id}>
+                                    <button
+                                      className={
+                                        button +
+                                        " w-full justify-start border-transparent"
+                                      }
+                                      onClick={() => browse([...trail, f])}
+                                    >
+                                      <FolderOpen className="size-4 shrink-0" />
+                                      <span className="truncate">{f.name}</span>
+                                    </button>
+                                  </li>
+                                ))}
+                            </ul>
+                            {!folder &&
+                              !listing?.files.some((f) =>
+                                f.mimeType.endsWith(".folder"),
+                              ) && (
+                                <p className="text-sm">
+                                  No folders on this page.
+                                </p>
+                              )}
+                            {listing?.nextPageToken && (
+                              <button
+                                className={button}
+                                onClick={() =>
+                                  browse(trail, listing.nextPageToken)
+                                }
+                              >
+                                Show more
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        <label className="flex min-h-11 items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={clips}
+                            onChange={(e) => setClips(e.target.checked)}
+                          />
+                          Include stills from short clips (up to 50 MB)
+                        </label>
+                        {clips && (
+                          <p className="text-xs text-zinc-400">
+                            AI sees the Drive thumbnail. Check the extracted
+                            frame in Preview before sharing.
+                          </p>
+                        )}
+                        <button
+                          className={primary + " w-full"}
+                          disabled={picking || (!source && !prompt.trim())}
+                          onClick={() => suggest(true)}
+                        >
+                          <Sparkles size={16} /> Create AI post
+                        </button>
+                      </>
+                    )}
+                    {!picking && (
+                      <button
+                        className={button + " w-full"}
+                        onClick={() =>
+                          listing
+                            ? setListing(undefined)
+                            : browse([], undefined, false)
+                        }
+                      >
+                        {listing
+                          ? "Close photo browser"
+                          : "Select photos manually"}
+                      </button>
+                    )}
+                  </>
                 )}
-                {listing && (
+                {listing && !picking && (
                   <DriveBrowser
                     folders={listing.files.filter((f) =>
                       f.mimeType.endsWith(".folder"),
@@ -402,7 +558,7 @@ export function ImageEditor({
                     }}
                   />
                 )}
-                {listing?.nextPageToken && (
+                {!picking && listing?.nextPageToken && (
                   <button
                     className={button}
                     onClick={() => browse(trail, listing.nextPageToken)}
@@ -456,6 +612,11 @@ export function ImageEditor({
                 <h3 className="text-sm font-semibold">
                   Selected photos · {photos.length}/10
                 </h3>
+                {pickedFrom && (
+                  <p className="break-words text-sm text-brand-cyan-300">
+                    AI picks from {pickedFrom}
+                  </p>
+                )}
                 {!photos.length && (
                   <p className="text-sm text-zinc-400">
                     The first photo will be your cover.
@@ -469,7 +630,9 @@ export function ImageEditor({
                     <DriveThumbnail fileId={p.id} name={p.name} size="sm" />
                     <div className="min-w-24 flex-1 text-sm">
                       <p className="truncate">
-                        {i === 0 ? "Cover" : i + 1} · {p.name}
+                        {i === 0 ? "Cover" : i + 1} ·{" "}
+                        {p.still && "Clip still · "}
+                        {p.name}
                       </p>
                       <label className="flex min-h-9 items-center gap-2">
                         <input

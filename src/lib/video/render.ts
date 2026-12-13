@@ -2,7 +2,7 @@ import { readFile, writeFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
-import { INTRO_SECONDS, LOGO_SECONDS, canEnhance, heroClip, neonSeconds, neonStart, type Clip, type Project } from "./project";
+import { INTRO_SECONDS, LOGO_SECONDS, canEnhance, totalSeconds, heroClip, neonSeconds, neonStart, type Clip, type Project } from "./project";
 
 import { execFfmpeg, videoEncoder, videoSourceFormat } from "./ffmpeg";
 const width = 720;
@@ -227,7 +227,35 @@ export async function renderVideo(project: Project, load: (asset: string) => Pro
       console.error("QTM concat failed", error);
       throw new Error("The clips rendered but couldn't be joined into one video. Fix: render again; if it repeats, remove the last clip you added.");
     }
-    return await readFile(output);
+    // A small still for the Versions list: a frame just after the logo intro, so it shows the car.
+    const thumbnail = await stillFrame(binary, output, folder, Math.min((effects.intro ? INTRO_SECONDS : 0) + 1, Math.max(0, totalSeconds(project) - 0.5)));
+    return { video: await readFile(output), thumbnail };
+  } finally {
+    await rm(folder, { force: true, recursive: true });
+  }
+}
+
+async function stillFrame(binary: string, video: string, folder: string, at: number) {
+  try {
+    const still = join(folder, "thumb.jpg");
+    await execFfmpeg(binary, [
+      "-hide_banner", "-loglevel", "error", "-ss", at.toFixed(2), "-i", video,
+      "-frames:v", "1", "-vf", "scale=180:-2", "-q:v", "6", "-y", still,
+    ], { timeout: 10_000 });
+    return `data:image/jpeg;base64,${(await readFile(still)).toString("base64")}`;
+  } catch (error) {
+    console.error("QTM thumbnail failed", error);
+    return null;
+  }
+}
+
+/** A thumbnail for a version exported before thumbnails were kept. */
+export async function videoThumbnail(source: Buffer, at: number) {
+  const folder = await mkdtemp(join(tmpdir(), "qtm-thumb-"));
+  try {
+    const video = join(folder, "reel.mp4");
+    await writeFile(video, source);
+    return await stillFrame(await videoEncoder(), video, folder, at);
   } finally {
     await rm(folder, { force: true, recursive: true });
   }

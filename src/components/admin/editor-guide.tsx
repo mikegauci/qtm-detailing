@@ -34,7 +34,7 @@ const STEPS: Step[] = [
   },
   {
     target: "versions", title: "7. Compare versions",
-    body: "Every export is saved as a version. Watch any of them, compare two side by side, or restore an older one. The bin deletes one version and Delete all clears the list; deleted videos can't be brought back.",
+    body: "Every export is saved as a version, named after the Drive folder (like “Alfa Romeo Brera V1”); each new reel starts again at V1. Tap the name to rename it, or the picture to watch it. Watch any of them, compare two side by side, or restore an older one. The bin deletes one version and Delete all clears the list; deleted videos can't be brought back.",
     missing: "Versions appear here after your first reel.",
   },
 ];

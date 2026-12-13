@@ -69,7 +69,7 @@ function snapToBeats(clips: Clip[]) {
   });
 }
 
-function usageCost(usage: OpenAI.Responses.ResponseUsage | undefined) {
+export function usageCost(usage: OpenAI.Responses.ResponseUsage | undefined) {
   if (!usage) return 0;
   const inputRate = Number(process.env.OPENAI_VIDEO_INPUT_USD_PER_M) || 0.75;
   const outputRate = Number(process.env.OPENAI_VIDEO_OUTPUT_USD_PER_M) || 4.5;
@@ -183,6 +183,11 @@ export async function planProject(project: Project, selected: string | null, com
     if (patch.neon && effects.neon && neon.length < MAX_NEON && !neonProblem(project, sized)) neon.push(clip.id);
     return sized;
   });
+
+  // Paid effects only when the owner asked for them; the model sometimes adds them anyway.
+  const asked = command ?? brief ?? "";
+  if (!/anim|motion|moving|come alive|to life/i.test(asked)) animate.length = 0;
+  if (!/neon|light.?streak|light.?paint|glow/i.test(asked)) neon.length = 0;
 
   // The model sometimes describes neon in its note without marking a shot, so honour an explicit request directly.
   let neonNote = "";

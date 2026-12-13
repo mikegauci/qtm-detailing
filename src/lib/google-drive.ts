@@ -405,3 +405,109 @@ export async function saveReelToDrive(video: Buffer, name: string) {
     }
   });
 }
+
+export type ReelDriveFolder = { id: string; name: string; path: string; modified: string | null };
+export type ReelDriveMedia = { id: string; name: string; mimeType: string; size: number; modified: string | null; folder: string };
+
+/** Every folder under the reel media root, a few levels deep, for finding the folder a prompt names. */
+export async function listReelDriveFolders(rootId: string, maxDepth = 3, maxFolders = 400) {
+  return withDriveErrorHandling(async () => {
+    const drive = await getDriveClient();
+    const found: ReelDriveFolder[] = [];
+    let level: { id: string; path: string }[] = [{ id: rootId, path: "" }];
+    for (let depth = 0; depth < maxDepth && level.length && found.length < maxFolders; depth++) {
+      const next: { id: string; path: string }[] = [];
+      for (const parent of level) {
+        let pageToken: string | undefined;
+        do {
+          const response = await drive.files.list({
+            q: `'${parent.id}' in parents and trashed = false and mimeType = 'application/vnd.google-apps.folder'`,
+            fields: "nextPageToken,files(id,name,modifiedTime)",
+            pageSize: 200,
+            pageToken,
+          });
+          for (const file of response.data.files ?? []) {
+            if (!file.id || found.length >= maxFolders) continue;
+            const path = parent.path ? `${parent.path} / ${file.name ?? "Untitled"}` : file.name ?? "Untitled";
+            found.push({ id: file.id, name: file.name ?? "Untitled", path, modified: file.modifiedTime ?? null });
+            next.push({ id: file.id, path });
+          }
+          pageToken = response.data.nextPageToken ?? undefined;
+        } while (pageToken && found.length < maxFolders);
+      }
+      level = next;
+    }
+    return found;
+  });
+}
+
+/** Photos and videos in a folder and its subfolders (for example Before and After folders inside a job folder). */
+export async function listReelDriveMedia(folderId: string, maxFiles = 200) {
+  return withDriveErrorHandling(async () => {
+    const drive = await getDriveClient();
+    const { data: root } = await drive.files.get({ fileId: folderId, fields: "id,name,mimeType,trashed" });
+    if (root.trashed || root.mimeType !== "application/vnd.google-apps.folder") {
+      throw new Error("That Drive folder is missing or in the bin. Fix: pick another folder.");
+    }
+    const media: ReelDriveMedia[] = [];
+    let level: { id: string; path: string }[] = [{ id: folderId, path: "" }];
+    for (let depth = 0; depth < 3 && level.length && media.length < maxFiles; depth++) {
+      const next: { id: string; path: string }[] = [];
+      for (const parent of level) {
+        let pageToken: string | undefined;
+        do {
+          const response = await drive.files.list({
+            q: `'${parent.id}' in parents and trashed = false and (mimeType contains 'image/' or mimeType contains 'video/' or mimeType = 'application/vnd.google-apps.folder')`,
+            fields: "nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+            orderBy: "name",
+            pageSize: 200,
+            pageToken,
+          });
+          for (const file of response.data.files ?? []) {
+            if (!file.id || !file.mimeType) continue;
+            if (file.mimeType === "application/vnd.google-apps.folder") {
+              next.push({ id: file.id, path: parent.path ? `${parent.path} / ${file.name}` : file.name ?? "" });
+            } else if (media.length < maxFiles) {
+              media.push({
+                id: file.id, name: file.name ?? "Drive media", mimeType: file.mimeType,
+                size: Number(file.size) || 0, modified: file.modifiedTime ?? null, folder: parent.path,
+              });
+            }
+          }
+          pageToken = response.data.nextPageToken ?? undefined;
+        } while (pageToken && media.length < maxFiles);
+      }
+      level = next;
+    }
+    return { name: root.name ?? "Drive folder", media };
+  });
+}
+
+/** Small JPEG previews of Drive files, so the AI can see them without downloading the originals. */
+export async function getReelDriveThumbnails(ids: string[]) {
+  return withDriveErrorHandling(async () => {
+    const auth = await getAuthenticatedOAuthClient();
+    const drive = google.drive({ version: "v3", auth });
+    const { token } = await auth.getAccessToken();
+    const sharp = (await import("sharp")).default;
+    const results = new Map<string, string>();
+    const queue = [...ids];
+    async function worker() {
+      for (let id = queue.shift(); id; id = queue.shift()) {
+        try {
+          const { data } = await drive.files.get({ fileId: id, fields: "thumbnailLink" });
+          if (!data.thumbnailLink || !token) continue;
+          const response = await fetch(data.thumbnailLink.replace(/=s\d+$/, "=s320"), { headers: { Authorization: `Bearer ${token}` } });
+          if (!response.ok) continue;
+          const jpeg = await sharp(Buffer.from(await response.arrayBuffer())).rotate()
+            .resize(256, 256, { fit: "inside" }).jpeg({ quality: 70 }).toBuffer();
+          results.set(id, `data:image/jpeg;base64,${jpeg.toString("base64")}`);
+        } catch {
+          // A file without a preview is still offered to the AI by name.
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: 6 }, worker));
+    return results;
+  });
+}

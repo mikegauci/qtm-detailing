@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { requireAdmin } from "@/lib/supabase/admin";
-import { downloadReelDriveFile, findFolderByPath, getDriveVideoAccess, getDriveRootFolderName, listReelDriveFiles, saveReelToDrive } from "@/lib/google-drive";
+import {
+  downloadReelDriveFile, findFolderByPath, getDriveVideoAccess, getDriveRootFolderName, getReelDriveThumbnails, listReelDriveFiles,
+  listReelDriveFolders, listReelDriveMedia, saveReelToDrive,
+} from "@/lib/google-drive";
+import { DRIVE_PICK_LIMIT, findFolderForPrompt, pickCandidates, pickDriveMedia } from "@/lib/video/drive-reel";
 import {
   ANIMATION_COST_USD, assetId, BUCKET, canEnhance, clipSchema, MAX_FILE_BYTES, neonCost, neonProblem, projectSchema, exceedsReelLimit,
   REEL_BUDGET_USD, formatUsd,
@@ -97,6 +101,46 @@ export async function POST(request: Request, { params }: { params: Promise<{ ope
         const { folder, page } = z.object({ folder: driveId.optional(), page: z.string().max(4096).optional() }).parse(body);
         const root = folder ?? (await findFolderByPath(getDriveRootFolderName()))?.id ?? "root";
         return ok(await listReelDriveFiles(root, page));
+      }
+      case "drive-gather": {
+        // A reel straight from Drive: find the folder (picked, or named in the prompt), then the AI picks the best files.
+        const { folder, prompt, reel } = z.object({
+          folder: driveId.optional(), prompt: z.string().trim().max(600), reel: assetId,
+        }).parse(body);
+        let cost = 0;
+        let source = folder;
+        if (!source) {
+          if (!prompt) throw new Error("No Drive folder was chosen. Fix: tap Pick Drive folder, or name the folder in your prompt.");
+          const root = (await findFolderByPath(getDriveRootFolderName()))?.id ?? "root";
+          const found = await findFolderForPrompt(prompt, await listReelDriveFolders(root));
+          cost += found.cost;
+          if (!found.folder) {
+            await record(reel, "plan", cost);
+            throw new Error(`Couldn't tell which Drive folder you mean${found.why ? ` (${found.why.replace(/\.$/, "")})` : ""}. Fix: write the folder's name as it appears in Drive, or tap Pick Drive folder.`);
+          }
+          source = found.folder.id;
+        }
+        const listed = await listReelDriveMedia(source);
+        const name = listed.name.trim();
+        // Files too big to copy (photos over 50 MB, videos over the phone-compression limit) are never offered.
+        const media = listed.media.filter((file) => file.size <= (file.mimeType.startsWith("video/") ? MAX_DRIVE_STREAM_BYTES : MAX_FILE_BYTES));
+        const tooLarge = listed.media.length - media.length;
+        if (!media.length) {
+          await record(reel, "plan", cost);
+          throw new Error(tooLarge
+            ? `Every file in the Drive folder “${name}” is too big to copy (videos over ${MAX_DRIVE_STREAM_BYTES / 1e6} MB, photos over 50 MB). Fix: trim the videos on your phone and add them with Phone files.`
+            : `The Drive folder “${name}” has no photos or videos. Fix: pick the folder that holds the job's media.`);
+        }
+        const candidates = pickCandidates(media);
+        const picked = await pickDriveMedia(media, await getReelDriveThumbnails(candidates.map((file) => file.id)), prompt);
+        cost += picked.cost;
+        await record(reel, "plan", cost);
+        const byId = new Map(media.map((file) => [file.id, file]));
+        return ok({
+          folder: { id: source, name }, total: media.length, tooLarge, limit: DRIVE_PICK_LIMIT,
+          files: picked.ids.map((id) => byId.get(id)!).filter(Boolean),
+          costs: await spend(reel).catch(() => null),
+        });
       }
       case "drive-import": {
         const { id } = z.object({ id: driveId }).parse(body);
